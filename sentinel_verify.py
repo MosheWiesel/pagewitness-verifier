@@ -28,19 +28,54 @@ and page-metadata files. Older packs keep the legacy media/ rules.
 
 Case Pack 1.6 may carry derived files under derived/ (content review:
 segments, assistive assessments, reviewer decisions; post records: the posts
-the captured pages state, each naming the evidence file it was read from),
+the captured pages state, each naming the evidence file it was read from;
+media text: machine transcripts of media files and text read from images, each
+naming the media file it was made from by SHA-256, never the original words;
+claims: AI-read statements, each with its exact quote and the evidence file it came from),
 declared in the manifest's derived_files apart from evidence_items. They are listed as
 "derived, not evidence" and checked for information only: they are never
 counted as evidence, cannot stand in for an evidence file, and nothing they
 say changes the result of an evidence check. Like every file they are covered
 by the package signature.
 
+Time stamps are added after signing, so the signature does not cover timestamps.json or
+timestamp_tokens/: a file there that timestamps.json does not list fails the pack.
+
+Case Pack 1.7 states on every evidence item how it was captured (capture_method; for a server
+capture also same_page_load). "Capture Provenance" warns when a 1.7 pack leaves that out and
+fails when it contradicts the pack's own capture record; older packs pass as before.
+
+"Time Evidence", shown for a pack that verified, says per pack which time-stamp authorities
+stamped what, naming each from the certificate that signed its token (timestamps.json is not
+signed); a nested pack of a case pack is also covered by the case manifest's stamps.
+
+"Provenance Record" says whether the manifest has a provenance block and its schema; schema 2
+(addresses, recipe, build, server clock check, egress) must agree with the rest of the manifest,
+and a clock offset the pack flags beyond its threshold is a warning. Packs without it pass.
+
+Key lifecycle: in --trusted-keys a line may read "<hex> retired" or "<hex> compromised <UTC
+moment>" (or give --compromised-key <hex>@<UTC moment>). A pack signed by a compromised key
+passes only when an RFC 3161 stamp over its signed contents, chaining to --trust-anchors, is older
+than that moment ("Signing Key Status"); otherwise it fails KEY_COMPROMISED. The same holds for a
+public audit checkpoint signed by such a key: its own stamp must be older.
+
+--receipt checks a signed data receipt (the issuer's answer for one receipt, saved as JSON): its
+signature and, once published, its inclusion path to a signed, timestamped public checkpoint.
+
+Running it without the repository: see docs/VERIFIER.md and scripts/verify_clean_env.sh.
+
+Every failure also has a named status, printed as "Status: <NAME>" (docs/VERIFIER.md, "Failure
+statuses"): TAMPERED_FILE, MANIFEST_EDITED, MISSING_FILE, EXTRA_FILE, WRONG_KEY, KEY_COMPROMISED,
+MISSING_TIMESTAMP, BAD_TSA_CHAIN, AUDIT_CHAIN_BROKEN, ... With --status-exit-codes the process
+exits with that status's own code (10-29) instead of the codes below.
+
 Exit codes:
     0 = All checks passed
     1 = Generic failure (bad ZIP, missing files)
-    2 = Tamper detected (hash mismatch, bad signature)
+    2 = Tamper detected (hash mismatch, bad signature, untrusted signer, undeclared file)
     3 = Audit chain gap or sequence violation
     4 = RFC3161 timestamp invalid
+    6 = Signer unknown: no trusted key was given to compare the signature with
 """
 
 import argparse
@@ -76,6 +111,116 @@ class CheckResult:
     detail: str = ""
     exit_code: int = 0  # 0=pass, 1=generic, 2=tamper, 3=chain, 4=tsa
     warning: bool = False  # passed, but with a limitation the reader must know about
+    facts: dict = field(default_factory=dict)  # what a later summary needs (never printed)
+    status: str = ""  # the named failure status (STATUS_CODES); inferred when left empty
+
+
+# ── Named failure statuses (docs/VERIFIER.md, "Failure statuses") ──
+# Every failed check has one. The pack's status is the first in this order among its failures:
+# the most specific cause first, so a changed evidence file reads TAMPERED_FILE even though the
+# signature over the pack fails with it. With --status-exit-codes the process exits with the
+# status's own code; by default it keeps the codes 1-6 above.
+STATUS_CODES = {
+    "OK": 0,
+    "ARCHIVE_INVALID": 10,       # not a readable ZIP, a corrupt entry, an unsafe path
+    "MANIFEST_EDITED": 11,       # manifest.json changed after signing (its own hash differs)
+    "MISSING_FILE": 12,          # a declared or required file is not in the pack
+    "EXTRA_FILE": 13,            # a file the manifest does not declare
+    "TAMPERED_FILE": 14,         # a file's SHA-256 differs from the manifest's
+    "AUDIT_CHAIN_BROKEN": 15,    # an audit entry changed, removed, reordered, or unbound
+    "WORM_PROOF_INVALID": 16,    # the storage lock proof is missing or contradicts the pack
+    "SIGNED_CONTENT_CHANGED": 17,  # the signed payload changed; the manifest's own hash still holds
+    "BAD_SIGNATURE": 18,         # the Ed25519 signature does not verify, or is malformed
+    "UNSIGNED": 19,              # no signature
+    "WRONG_KEY": 20,             # a valid signature by a key that is not one of the pinned keys
+    "KEY_COMPROMISED": 21,       # signed by a key reported compromised, with no older time stamp
+    "MISSING_TIMESTAMP": 22,     # no RFC 3161 token (or its file) where one is required
+    "BAD_TSA_CHAIN": 23,         # a token whose authority does not chain to the trust anchors
+    "BAD_TIMESTAMP": 24,         # a token that does not verify or is bound to other data
+    "PROVENANCE_INVALID": 25,    # the provenance block contradicts the pack
+    "CONTENT_INCONSISTENT": 26,  # the pack's records contradict each other
+    "FORMAT_INVALID": 27,        # an unsupported or inconsistent package format
+    "SIGNER_UNKNOWN": 28,        # consistent, but no trusted key was given to compare with
+    "ERROR": 29,                 # anything else (unreadable input, a missing library)
+}
+STATUS_PRIORITY = [name for name in STATUS_CODES if name != "OK"]
+
+
+def _detail_status(name: str, detail: str) -> str | None:
+    text = detail or ""
+    lower = text.lower()
+    if name in ("ZIP Integrity", "ZIP Safe Extraction"):
+        return "ARCHIVE_INVALID"
+    if name == "Required Files" or "package file missing" in text:
+        return "MISSING_FILE"
+    if name == "Package Format":
+        return "FORMAT_INVALID"
+    if name in ("Manifest Hashes", "Case Manifest"):
+        if "evidence file missing" in text or "package file missing" in text:
+            return "MISSING_FILE"
+        if "is not declared in the manifest" in text or "Files not declared" in text:
+            return "EXTRA_FILE"
+        if "got=" in text or "hash or size mismatch" in text:
+            return "TAMPERED_FILE"
+        if "Unsupported case package format" in text:
+            return "FORMAT_INVALID"
+        return "CONTENT_INCONSISTENT"
+    if name == "Ed25519 Signature":
+        if "No signature in manifest" in text:
+            return "UNSIGNED"
+        if "UNTRUSTED SIGNER" in text:
+            return "WRONG_KEY"
+        if "SIGNER UNKNOWN" in text:
+            return "SIGNER_UNKNOWN"
+        if "payload_hash mismatch" in text:
+            return "SIGNED_CONTENT_CHANGED"
+        if "required to verify" in text or "Cannot read manifest" in text:
+            return "ERROR"
+        return "BAD_SIGNATURE"
+    if name == "Signing Key Status":
+        return "KEY_COMPROMISED"
+    if name in ("Audit Chain", "Public Audit Checkpoints", "Bitcoin Proofs", "Checkpoint Log"):
+        return "AUDIT_CHAIN_BROKEN"
+    if name == "RFC3161 Timestamps":
+        if "required to verify" in text or "Cannot load trust anchors" in text:
+            return "ERROR"
+        if "does not chain to a supplied trust anchor" in text:
+            return "BAD_TSA_CHAIN"
+        if "No RFC3161 timestamp tokens" in text or "token file missing" in text \
+                or "No timestamp is bound" in text:
+            return "MISSING_TIMESTAMP"
+        if "timestamp_tokens/ that timestamps.json does not list" in text:
+            return "EXTRA_FILE"
+        return "BAD_TIMESTAMP"
+    if name == "WORM Proof":
+        return "WORM_PROOF_INVALID"
+    if name == "Provenance Record":
+        return "PROVENANCE_INVALID"
+    if name == "Capture Provenance":
+        return "PROVENANCE_INVALID"
+    if "cannot read" in lower:
+        return "ERROR"
+    return None
+
+
+def failure_status(check: CheckResult) -> str:
+    """The named status of one check: OK when it passed."""
+    if check.passed:
+        return "OK"
+    if check.status in STATUS_CODES:
+        return check.status
+    status = _detail_status(check.name, check.detail)
+    if status:
+        return status
+    if check.exit_code == 2:
+        return "CONTENT_INCONSISTENT"
+    if check.exit_code == 3:
+        return "AUDIT_CHAIN_BROKEN"
+    if check.exit_code == 4:
+        return "BAD_TIMESTAMP"
+    if check.exit_code == 6:
+        return "SIGNER_UNKNOWN"
+    return "ERROR"
 
 
 @dataclass
@@ -90,6 +235,20 @@ class VerificationReport:
     def worst_exit_code(self) -> int:
         codes = [c.exit_code for c in self.checks if not c.passed]
         return max(codes) if codes else 0
+
+    @property
+    def statuses(self) -> list[str]:
+        """Every failure status found, in STATUS_PRIORITY order (empty when all passed)."""
+        found = {failure_status(c) for c in self.checks if not c.passed}
+        return [name for name in STATUS_PRIORITY if name in found]
+
+    @property
+    def status(self) -> str:
+        statuses = self.statuses
+        return statuses[0] if statuses else "OK"
+
+    def exit_code(self, status_codes: bool = False) -> int:
+        return STATUS_CODES[self.status] if status_codes else self.worst_exit_code
 
     def print_report(self):
         print(f"\n{C.BOLD}{'='*60}{C.END}")
@@ -116,6 +275,9 @@ class VerificationReport:
         else:
             failed = [c for c in self.checks if not c.passed]
             print(f"  {C.FAIL}{C.BOLD}{len(failed)} CHECK(S) FAILED{C.END}")
+        statuses = self.statuses
+        also = f" (also: {', '.join(statuses[1:])})" if len(statuses) > 1 else ""
+        print(f"  Status: {self.status}{also}")
         print(f"{'='*60}\n")
 
 
@@ -609,6 +771,32 @@ def check_capture_indexes(extract_dir: str) -> CheckResult:
             for position, page in enumerate(pages):
                 for evidence_id in (page.get("evidence_ids") or []) if isinstance(page, dict) else []:
                     ref_ok(f"crawl map page {position}", evidence_id)
+            # Older posts of a feed (optional, sentinel-feed-history/1): each page kept names
+            # its evidence files and their SHA-256.
+            history = document.get("history")
+            if history is not None and not isinstance(history, dict):
+                problems.append(f"{item_id}: crawl map history must be an object")
+                continue
+            # Public comments of posts (optional, sentinel-feed-comments/1): the same, for each
+            # comments page kept.
+            comments = document.get("comments")
+            if comments is not None and not isinstance(comments, dict):
+                problems.append(f"{item_id}: crawl map comments must be an object")
+                continue
+            for part, section in (("older-posts", history), ("comments", comments)):
+                for position, page in enumerate((section or {}).get("pages") or []):
+                    if not isinstance(page, dict) or page.get("status") != "captured":
+                        continue
+                    files = page.get("files")
+                    if not isinstance(files, list) or not files:
+                        problems.append(f"{item_id}: {part} page {position} names no evidence")
+                        continue
+                    for entry in files:
+                        label = f"{part} page {position}"
+                        if not isinstance(entry, dict) or not entry.get("sha256"):
+                            problems.append(f"{item_id}: {label} file has no sha256")
+                            continue
+                        ref_ok(label, entry.get("evidence_id"), entry["sha256"])
         elif kind == "HTTP_TRANSACTION_JSON":
             for position, txn in enumerate(document.get("asset_downloads") or []):
                 if isinstance(txn, dict) and txn.get("evidence_id"):
@@ -771,8 +959,12 @@ def _check_ai_assessments(extract_dir: str, data, manifest: dict) -> tuple[list[
     # Segments must still match the preserved text they were cut from.
     texts: dict[str, str] = {}
     items = {str(i.get("id")): i for i in manifest.get("evidence_items") or [] if isinstance(i, dict)}
-    segments = [s for s in data.get("segments") or [] if isinstance(s, dict)]
-    matched = unmatched = unchecked = 0
+    all_segments = [s for s in data.get("segments") or [] if isinstance(s, dict)]
+    # Segments of machine-made media text are checked against that derived text, apart.
+    media_segments = [s for s in all_segments if s.get("derived_source") == "media_text"]
+    segments = [s for s in all_segments if s.get("derived_source") != "media_text"]
+    matched = unmatched = unchecked = misquoted = 0
+    preserved: dict[str, tuple[str, str]] = {}  # segment id -> (sha256, its preserved words)
     for segment in segments:
         item = items.get(str(segment.get("evidence_item_id")))
         path = segment.get("evidence_export_path")
@@ -791,14 +983,189 @@ def _check_ai_assessments(extract_dir: str, data, manifest: dict) -> tuple[list[
         if text is None or not isinstance(start, int) or not isinstance(end, int) \
                 or not 0 <= start < end <= len(text):
             unmatched += 1
-        elif hashlib.sha256(text[start:end].encode("utf-8")).hexdigest() == segment.get("sha256"):
-            matched += 1
-        else:
+        elif hashlib.sha256(text[start:end].encode("utf-8")).hexdigest() != segment.get("sha256"):
             unmatched += 1
+        elif "text" in segment and segment.get("text") != text[start:end]:
+            # The offsets and hash are right, but the words the file shows are not those words.
+            misquoted += 1
+        else:
+            matched += 1
+            preserved[str(segment.get("id"))] = (str(segment.get("sha256")), text[start:end])
     facts.append(f"{matched} of {len(segments)} segment(s) match the preserved text"
                  + (f", {unchecked} not checkable here" if unchecked else ""))
     if unmatched:
         problems.append(f"{unmatched} segment(s) do not match the preserved text")
+    if misquoted:
+        problems.append(f"{misquoted} segment(s) show words that differ from the preserved text")
+    machine: dict[str, tuple[str, str]] = {}  # media segment id -> (sha256, the machine's words)
+    if media_segments:
+        media_facts, media_problems, machine = _check_media_segments(
+            extract_dir, manifest, media_segments)
+        facts.extend(media_facts)
+        problems.extend(media_problems)
+    # What an assessment cites must be the preserved words at its offsets in that segment.
+    quoted = quote_ok = quote_bad = quote_unchecked = 0
+    machine_quoted = machine_ok = machine_bad = 0
+    for entry in entries:
+        record = entry.get("record") if isinstance(entry.get("record"), dict) else {}
+        named = record.get("segment") if isinstance(record.get("segment"), dict) else {}
+        if str(named.get("id")) in machine:
+            # A quote of machine-made text: checked against that text, and counted apart.
+            words = machine[str(named.get("id"))]
+            for result in record.get("results") or []:
+                for span in (result.get("spans") or []) if isinstance(result, dict) else []:
+                    if not isinstance(span, dict) or not span.get("text"):
+                        continue
+                    machine_quoted += 1
+                    start, end = span.get("start"), span.get("end")
+                    if named.get("sha256") == words[0] and isinstance(start, int) \
+                            and isinstance(end, int) and 0 <= start < end <= len(words[1]) \
+                            and words[1][start:end] == span["text"]:
+                        machine_ok += 1
+                    else:
+                        machine_bad += 1
+            continue
+        source = preserved.get(str(named.get("id")))
+        for result in record.get("results") or []:
+            for span in (result.get("spans") or []) if isinstance(result, dict) else []:
+                if not isinstance(span, dict) or not span.get("text"):
+                    continue
+                quoted += 1
+                start, end = span.get("start"), span.get("end")
+                if source is None:
+                    quote_unchecked += 1
+                elif named.get("sha256") == source[0] and isinstance(start, int) \
+                        and isinstance(end, int) and 0 <= start < end <= len(source[1]) \
+                        and source[1][start:end] == span["text"]:
+                    quote_ok += 1
+                else:
+                    quote_bad += 1
+    if quoted:
+        facts.append(f"{quote_ok} of {quoted} cited quote(s) match the preserved text"
+                     + (f", {quote_unchecked} not checkable here" if quote_unchecked else ""))
+    if quote_bad:
+        problems.append(f"{quote_bad} cited quote(s) differ from the preserved text "
+                        "at their offsets")
+    if machine_quoted:
+        facts.append(f"{machine_ok} of {machine_quoted} cited quote(s) are from machine-made "
+                     "media text and match it (a quote of a machine transcript or reading, "
+                     "not of the original words)")
+    if machine_bad:
+        problems.append(f"{machine_bad} cited quote(s) differ from the machine-made media text "
+                        "at their offsets")
+    return facts, problems
+
+
+def _declared_derived_json(extract_dir: str, manifest: dict, kind: str):
+    """The parsed JSON of the derived file the manifest declares with this kind, or None."""
+    for item in manifest.get("derived_files") or []:
+        if isinstance(item, dict) and item.get("kind") == kind and _derived_path_ok(item.get("path")):
+            full = Path(extract_dir, *PurePosixPath(item["path"]).parts)
+            if full.is_symlink() or not full.is_file():
+                return None
+            try:
+                return json.loads(full.read_bytes())
+            except (ValueError, RecursionError, OSError):
+                return None
+    return None
+
+
+def _check_media_segments(extract_dir: str, manifest: dict, segments: list):
+    """(facts, problems, {segment id: (sha256, words)}) for segments of machine-made text."""
+    data = _declared_derived_json(extract_dir, manifest, "media_text")
+    entries = {}
+    if isinstance(data, dict) and data.get("format") == DERIVED_MEDIA_TEXT_FORMAT:
+        entries = {str(e.get("id")): e for e in data.get("entries") or [] if isinstance(e, dict)}
+    matched = unmatched = unchecked = 0
+    words: dict[str, tuple[str, str]] = {}
+    for segment in segments:
+        entry = entries.get(str(segment.get("media_text_id")))
+        text = entry.get("text") if entry else None
+        if not isinstance(text, str) or segment.get("source_sha256") != entry.get("text_sha256") \
+                or str(segment.get("evidence_item_id")) != str(entry.get("evidence_item_id")) \
+                or hashlib.sha256(text.encode("utf-8")).hexdigest() != entry.get("text_sha256"):
+            unchecked += 1
+            continue
+        start, end = segment.get("start"), segment.get("end")
+        if not isinstance(start, int) or not isinstance(end, int) \
+                or not 0 <= start < end <= len(text) \
+                or hashlib.sha256(text[start:end].encode("utf-8")).hexdigest() != segment.get("sha256") \
+                or ("text" in segment and segment.get("text") != text[start:end]):
+            unmatched += 1
+            continue
+        matched += 1
+        words[str(segment.get("id"))] = (str(segment.get("sha256")), text[start:end])
+    facts = [f"{matched} of {len(segments)} segment(s) of machine-made media text match that "
+             "derived text (derived/media_text.json; not the original words)"
+             + (f", {unchecked} not checkable here" if unchecked else "")]
+    problems = []
+    if unmatched:
+        problems.append(f"{unmatched} segment(s) of machine-made media text do not match it")
+    return facts, problems, words
+
+
+DERIVED_MEDIA_TEXT_FORMAT = "sentinel-derived-media-text/1"
+MEDIA_TEXT_EVIDENCE_TYPES = {"VIDEO", "AUDIO", "IMAGE", "SCREENSHOT"}
+
+
+def _check_media_text(extract_dir: str, data, manifest: dict) -> tuple[list[str], list[str]]:
+    """(facts, problems) about a derived media text file; informational only.
+
+    Each entry must name an evidence item of this pack (a video, audio or image file) whose
+    recorded SHA-256 is the entry's media_sha256 and, when the pack holds evidence files, whose
+    file still has that hash; its text must match its text_sha256; and it must say it is
+    machine-made. It is never evidence and never the original words.
+    """
+    facts: list[str] = []
+    problems: list[str] = []
+    if not isinstance(data, dict) or data.get("format") != DERIVED_MEDIA_TEXT_FORMAT:
+        return facts, ["unknown derived file format"]
+    if data.get("derived") is not True or data.get("evidence") is not False:
+        problems.append("the file does not label itself derived, not evidence")
+    entries = [e for e in data.get("entries") or [] if isinstance(e, dict)]
+    items = {str(i.get("id")): i for i in manifest.get("evidence_items") or []
+             if isinstance(i, dict)}
+    file_hashes: dict[str, str | None] = {}
+    named = unnamed = text_bad = unlabelled = 0
+    kinds = {"transcript": 0, "image_text": 0}
+    for entry in entries:
+        if entry.get("kind") in kinds:
+            kinds[entry["kind"]] += 1
+        if not str(entry.get("label") or "").strip() or entry.get("kind") not in kinds:
+            unlabelled += 1
+        text = entry.get("text")
+        if not isinstance(text, str) or hashlib.sha256(text.encode("utf-8")).hexdigest() \
+                != entry.get("text_sha256"):
+            text_bad += 1
+        item = items.get(str(entry.get("evidence_item_id")))
+        if not item or item.get("type") not in MEDIA_TEXT_EVIDENCE_TYPES \
+                or not entry.get("media_sha256") \
+                or item.get("file_hash_sha256") != entry.get("media_sha256"):
+            unnamed += 1
+            continue
+        path = item.get("export_path")
+        if path and path not in file_hashes:
+            try:
+                file_hashes[path] = _sha256_file(resolve_export_path(extract_dir, path))
+            except (ValueError, OSError):
+                file_hashes[path] = None
+        if path and file_hashes.get(path) not in (None, entry.get("media_sha256")):
+            unnamed += 1
+        else:
+            named += 1
+    with_text = sum(1 for e in entries if e.get("status") == "ok" and e.get("text"))
+    facts.append(f"{kinds['transcript']} machine transcript(s), {kinds['image_text']} text(s) read "
+                 f"from images ({with_text} with text): machine-made, not the original words")
+    facts.append(f"{named} of {len(entries)} name a media file of this pack with the same SHA-256")
+    if unnamed:
+        problems.append(f"{unnamed} media text entr{'y does' if unnamed == 1 else 'ies do'} not "
+                        "name a media file of this pack with the same SHA-256")
+    if text_bad:
+        problems.append(f"{text_bad} media text entr{'y does' if text_bad == 1 else 'ies do'} not "
+                        "match its text_sha256")
+    if unlabelled:
+        problems.append(f"{unlabelled} media text entr{'y does' if unlabelled == 1 else 'ies do'} "
+                        "not say it is machine-made")
     return facts, problems
 
 
@@ -843,11 +1210,89 @@ def _check_post_records(extract_dir: str, data, manifest: dict) -> tuple[list[st
     platforms = sorted({str(r.get("platform")) for r in records if r.get("platform")})
     facts.append(f"{len(records)} post record(s)"
                  + (f" ({', '.join(platforms)[:200]})" if platforms else ""))
+    older = from_comment_pages = 0
+    for record in records:
+        source = items.get(str(record.get("source_evidence_item_id"))) or {}
+        metadata = source.get("capture_metadata")
+        if isinstance(metadata, dict) and isinstance(metadata.get("history_page"), int):
+            older += 1
+        if isinstance(metadata, dict) and isinstance(metadata.get("comments_page"), int):
+            from_comment_pages += 1
+    if older:
+        facts.append(f"{older} read from older-posts pages (evidence/history/)")
+    # Comments name the post whose thread they are in and what they answer; both are ids of
+    # records in this file when the capture kept them (a parent may be outside what was kept).
+    comment_records = [r for r in records if r.get("kind") == "comment"]
+    if comment_records:
+        ids = {(str(r.get("platform")), str(r.get("post_id"))) for r in records}
+        in_thread = sum(1 for r in comment_records
+                        if (str(r.get("platform")), str(r.get("thread_post_id"))) in ids)
+        answered = sum(1 for r in comment_records
+                       if (str(r.get("platform")), str(r.get("parent_post_id"))) in ids)
+        facts.append(f"{len(comment_records)} comment(s), {from_comment_pages} record(s) read "
+                     "from comment pages (evidence/comments/); "
+                     f"{in_thread} name a post of this file as their thread, "
+                     f"{answered} name the post or comment they answer")
+        unlinked = sum(1 for r in comment_records if not r.get("thread_post_id"))
+        if unlinked:
+            problems.append(f"{unlinked} comment(s) name no thread")
     facts.append(f"{matched} of {len(records)} name an evidence file of this pack "
                  "with the same SHA-256")
     if unmatched:
         problems.append(f"{unmatched} post record(s) do not name an evidence file of this pack "
                         "with the same SHA-256")
+    return facts, problems
+
+
+DERIVED_CLAIMS_FORMAT = "sentinel-derived-claims/1"
+
+
+def _check_claims(extract_dir: str, data, manifest: dict) -> tuple[list[str], list[str]]:
+    """(facts, problems) about a derived claims file; informational only.
+
+    Every claim names a TEXT_EXTRACT evidence item of this pack with the same SHA-256, and its
+    quote must be the characters ``[char_start:char_end]`` of that preserved text. The file is
+    AI output about the evidence: it must say so, and it never decides a verdict.
+    """
+    facts: list[str] = []
+    problems: list[str] = []
+    if not isinstance(data, dict) or data.get("format") != DERIVED_CLAIMS_FORMAT:
+        return facts, ["unknown derived file format"]
+    if data.get("derived") is not True or data.get("evidence") is not False \
+            or data.get("ai_derived") is not True:
+        problems.append("the file does not label itself AI-derived, not evidence")
+    claims = [c for c in data.get("claims") or [] if isinstance(c, dict)]
+    items = {str(i.get("id")): i for i in manifest.get("evidence_items") or [] if isinstance(i, dict)}
+    texts: dict[str, str | None] = {}
+    matched = unmatched = unchecked = 0
+    for claim in claims:
+        item = items.get(str(claim.get("evidence_item_id")))
+        path = claim.get("evidence_export_path")
+        if not item or item.get("type") != "TEXT_EXTRACT" or item.get("export_path") != path \
+                or item.get("file_hash_sha256") != claim.get("source_sha256"):
+            unchecked += 1
+            continue
+        if path not in texts:
+            try:
+                with open(resolve_export_path(extract_dir, path), "rb") as handle:
+                    texts[path] = handle.read().decode("utf-8")
+            except (ValueError, OSError, UnicodeDecodeError):
+                texts[path] = None
+        text = texts[path]
+        start, end = claim.get("char_start"), claim.get("char_end")
+        if text is None or not isinstance(start, int) or not isinstance(end, int) \
+                or not 0 <= start < end <= len(text) or text[start:end] != claim.get("quote"):
+            unmatched += 1
+        else:
+            matched += 1
+    facts.append(f"{len(claims)} AI-derived claim(s), {len(data.get('entities') or [])} entit"
+                 f"{'y' if len(data.get('entities') or []) == 1 else 'ies'}")
+    facts.append(f"{matched} of {len(claims)} quote(s) are exactly the preserved text they name")
+    if unchecked:
+        problems.append(f"{unchecked} claim(s) do not name a text evidence file of this pack "
+                        "with the same SHA-256")
+    if unmatched:
+        problems.append(f"{unmatched} claim quote(s) are not the preserved text they name")
     return facts, problems
 
 
@@ -896,7 +1341,9 @@ def check_derived_files(extract_dir: str) -> CheckResult:
         if not digest_ok:
             problems.append(f"{path}: does not match its declared hash")
         checker = {"ai_assessments": _check_ai_assessments,
-                   "post_records": _check_post_records}.get(item.get("kind"))
+                   "post_records": _check_post_records,
+                   "media_text": _check_media_text,
+                   "claims": _check_claims}.get(item.get("kind"))
         if checker is not None:
             try:
                 facts, more = checker(extract_dir, json.loads(data_bytes), manifest)
@@ -940,6 +1387,290 @@ def check_capture_outcome(extract_dir: str) -> CheckResult:
         return CheckResult(name, False, "; ".join(problems), exit_code=2)
     detail = f"{status}: {', '.join(str(r) for r in reasons)}" if reasons else status
     return CheckResult(name, True, detail)
+
+
+PROVENANCE_SINCE = (1, 7)
+CAPTURE_METHODS = {"server", "extension", "shared_screen", "not_recorded"}
+_METHOD_WORDS = {
+    "server": "a capture by the PageWitness server",
+    "extension": "a capture sent by the investigator's browser extension",
+    "shared_screen": "a capture of the investigator's shared screen",
+    "not_recorded": "a capture whose method was not recorded when it was made",
+}
+
+
+def _format_version(manifest: dict) -> tuple[int, int]:
+    version = str(
+        manifest.get("package_format_version") or manifest.get("manifest_version") or "1.0"
+    )
+    try:
+        major, minor = version.split(".")[:2]
+        return int(major), int(minor)
+    except ValueError:
+        return 0, 0
+
+
+def _capture_record_method(items: list[dict]) -> dict | None:
+    """The capture_method of the pack's capture record (EXTRACTION_META), as the report reads it."""
+    for item in items:
+        metadata = item.get("capture_metadata")
+        if item.get("type") == "EXTRACTION_META" and isinstance(metadata, dict) \
+                and isinstance(metadata.get("capture_method"), dict):
+            return metadata["capture_method"]
+    return None
+
+
+def check_capture_provenance(extract_dir: str) -> CheckResult:
+    """Case Pack 1.7: every evidence item states how it was captured.
+
+    Server captures also state, per item, whether it came from the browser's one page load
+    (same_page_load true/false, or null when the capture recorded no page load). A 1.7 pack
+    that leaves any of it out passes with a warning; a pack that contradicts its own capture
+    record fails. Older packs do not state it per item and pass as before.
+    """
+    name = "Capture Provenance"
+    try:
+        manifest = _load_manifest(extract_dir)
+    except Exception as e:
+        return CheckResult(name, False, f"Cannot read manifest: {e}", exit_code=1)
+    items = [i for i in manifest.get("evidence_items") or [] if isinstance(i, dict)]
+    record = _capture_record_method(items)
+    record_mode = record.get("capture_mode") if record else None
+    record_mode = record_mode if isinstance(record_mode, str) else None
+    if _format_version(manifest) < PROVENANCE_SINCE:
+        detail = "Not stated per item: this package format is older than 1.7"
+        if record_mode:
+            detail += f"; its capture record states {_METHOD_WORDS.get(record_mode, record_mode)}"
+        return CheckResult(name, True, detail)
+    gaps: list[str] = []
+    problems: list[str] = []
+    block = manifest.get("provenance")
+    if not isinstance(block, dict):
+        block = {}
+        gaps.append("the manifest has no provenance statement")
+    pack_mode = block.get("capture_method")
+    if record_mode and pack_mode and pack_mode != record_mode:
+        problems.append(f"the pack states a {pack_mode} capture, "
+                        f"its capture record a {record_mode} one")
+    one_load = ((record or {}).get("same_page_load") or {}).get("one_page_load") \
+        if isinstance((record or {}).get("same_page_load"), dict) else None
+    unstated = no_flag = differ = 0
+    counts: dict[str, int] = {}
+    loads = {True: 0, False: 0, None: 0}
+    for item in items:
+        mode = item.get("capture_method")
+        if not isinstance(mode, str) or mode not in CAPTURE_METHODS:
+            unstated += 1
+            continue
+        counts[mode] = counts.get(mode, 0) + 1
+        if pack_mode and mode != pack_mode:
+            differ += 1
+        if mode != "server":
+            continue
+        flag = item.get("same_page_load", "absent")
+        if not (flag is None or isinstance(flag, bool)):
+            no_flag += 1
+            continue
+        loads[flag] += 1
+        if flag is True and one_load is False:
+            problems.append(f"{str(item.get('id'))[:12]}: states the same page load, but the "
+                            "capture record says the browser loaded the page more than once")
+    if differ:
+        problems.append(f"{differ} item(s) state a capture method other than the pack's")
+    if unstated:
+        gaps.append(f"{unstated} of {len(items)} evidence item(s) do not state how they "
+                    "were captured")
+    if no_flag:
+        gaps.append(f"{no_flag} server-captured item(s) do not state whether they come from the "
+                    "browser's one page load")
+    if counts.get("not_recorded"):
+        gaps.append(f"{counts['not_recorded']} item(s): the capture method was not recorded when "
+                    "the capture was made")
+    if problems:
+        return CheckResult(name, False, "; ".join(problems[:10]), exit_code=2)
+    lines = [f"{_METHOD_WORDS.get(mode, mode)}: {count} of {len(items)} item(s)"
+             for mode, count in sorted(counts.items())]
+    if counts.get("server"):
+        lines.append(f"same page load: {loads[True]} item(s) from the browser's one page load, "
+                     f"{loads[False]} not from it (separate requests, records or extracted text), "
+                     f"{loads[None]} with no page load recorded")
+    if not items:
+        lines.append("No evidence items")
+    return CheckResult(name, True, "\n".join(lines + [f"WARNING: {gap}" for gap in gaps]),
+                       warning=bool(gaps))
+
+
+PROVENANCE_PREFIX = "sentinel-provenance/"
+PROVENANCE_READS = 2  # the newest provenance schema this verifier checks
+CLOCK_STATES = {"SYNCED", "UNSYNCED", "UNKNOWN"}
+
+
+def _opt_str(value) -> bool:
+    return value is None or isinstance(value, str)
+
+
+def _provenance_problems(manifest: dict, block: dict) -> list[str]:
+    """Schema 2: the block must be well formed and agree with the rest of the signed manifest."""
+    problems: list[str] = []
+    urls = block.get("urls")
+    if not isinstance(urls, dict):
+        problems.append("urls is missing")
+        urls = {}
+    for key in ("original_url", "captured_url", "final_url"):
+        if not _opt_str(urls.get(key)):
+            problems.append(f"urls.{key} is not an address")
+    chain = urls.get("redirect_chain")
+    if not isinstance(chain, list) or not all(isinstance(url, str) for url in chain):
+        problems.append("urls.redirect_chain is not a list of addresses")
+        chain = []
+    for key, top in (("captured_url", "captured_url"), ("final_url", "final_url")):
+        if key in urls and top in manifest and urls.get(key) != manifest.get(top):
+            problems.append(f"urls.{key} differs from the manifest's {top}")
+    if "redirect_chain" in manifest and chain != list(manifest.get("redirect_chain") or []):
+        problems.append("urls.redirect_chain differs from the manifest's redirect_chain")
+    for part in ("recipe", "build", "clock", "egress"):
+        if not isinstance(block.get(part), dict):
+            problems.append(f"{part} is missing")
+    build = block.get("build") if isinstance(block.get("build"), dict) else {}
+    pack_app = ((build.get("pack") or {}).get("app") or {}) if isinstance(build.get("pack"), dict) else {}
+    if pack_app.get("version") is not None and manifest.get("sentinel_version") is not None \
+            and pack_app.get("version") != manifest.get("sentinel_version"):
+        problems.append("build.pack.app.version differs from the manifest's sentinel_version")
+    clock = block.get("clock") if isinstance(block.get("clock"), dict) else {}
+    if clock:
+        state, offset, threshold = clock.get("state"), clock.get("offset_ms"), clock.get("threshold_ms")
+        if state not in CLOCK_STATES:
+            problems.append(f"clock.state {state!r} is not one of {sorted(CLOCK_STATES)}")
+        if offset is not None and (isinstance(offset, bool) or not isinstance(offset, int)):
+            problems.append("clock.offset_ms is not a whole number of milliseconds")
+            offset = None
+        if isinstance(threshold, bool) or not isinstance(threshold, int) or threshold <= 0:
+            problems.append("clock.threshold_ms is not a positive whole number")
+            threshold = None
+        if threshold is not None and isinstance(clock.get("beyond_threshold"), bool):
+            beyond = state == "SYNCED" and offset is not None and abs(offset) > threshold
+            if clock["beyond_threshold"] != beyond:
+                problems.append("clock.beyond_threshold contradicts clock.offset_ms and threshold_ms")
+        elif "beyond_threshold" in clock:
+            problems.append("clock.beyond_threshold is not true or false")
+    egress = block.get("egress") if isinstance(block.get("egress"), dict) else {}
+    if egress:
+        method = block.get("capture_method")
+        fetched = egress.get("fetched_by")
+        if method == "server" and fetched != "server":
+            problems.append("egress.fetched_by contradicts a server capture")
+        if method in ("extension", "shared_screen") and fetched == "server":
+            problems.append("egress.fetched_by says the server fetched a capture sent by a browser")
+        if not isinstance(egress.get("server_address_disclosed"), bool):
+            problems.append("egress.server_address_disclosed is not true or false")
+    return problems
+
+
+def check_provenance_record(extract_dir: str) -> CheckResult:
+    """The manifest's provenance block: whether it is there, its schema, and (schema 2) that it
+    is well formed and agrees with the rest of the manifest. Packs without it pass as before."""
+    name = "Provenance Record"
+    try:
+        manifest = _load_manifest(extract_dir)
+    except Exception as e:
+        return CheckResult(name, False, f"Cannot read manifest: {e}", exit_code=1)
+    block = manifest.get("provenance")
+    if block is None or block == {}:
+        return CheckResult(name, True, "No provenance block: the pack was made before Case Pack 1.7",
+                           facts={"schema_version": None})
+    if not isinstance(block, dict):
+        return CheckResult(name, False, "the provenance block is not an object", exit_code=2,
+                           status="PROVENANCE_INVALID")
+    fmt = str(block.get("format") or "")
+    version = block.get("schema_version")
+    if version is None and fmt == PROVENANCE_PREFIX + "1":
+        version = 1
+    if not fmt.startswith(PROVENANCE_PREFIX) or isinstance(version, bool) \
+            or not isinstance(version, int) or fmt != f"{PROVENANCE_PREFIX}{version}":
+        return CheckResult(name, False, f"the provenance block names format {fmt!r} and schema "
+                           f"{version!r}, which do not agree", exit_code=2, status="PROVENANCE_INVALID")
+    facts = {"schema_version": version}
+    if version == 1:
+        return CheckResult(name, True, f"Present, schema 1 ({fmt}): how the capture was made; it "
+                           "states no addresses, recipe, build, clock check or egress", facts=facts)
+    if version > PROVENANCE_READS:
+        return CheckResult(name, True, f"Present, schema {version} ({fmt})\nWARNING: this verifier "
+                           f"reads provenance schemas up to {PROVENANCE_READS}; the block was not "
+                           "checked (it is signed with the rest of the manifest)",
+                           warning=True, facts=facts)
+    problems = _provenance_problems(manifest, block)
+    if problems:
+        return CheckResult(name, False, f"schema {version}: " + "; ".join(problems[:10]),
+                           exit_code=2, status="PROVENANCE_INVALID", facts=facts)
+    urls, recipe, build = block["urls"], block["recipe"], block["build"]
+    clock, egress = block["clock"], block["egress"]
+    capture = build.get("capture") if isinstance(build.get("capture"), dict) else {}
+    app = capture.get("app") if isinstance(capture.get("app"), dict) else {}
+    browser = capture.get("browser") if isinstance(capture.get("browser"), dict) else {}
+    chain = urls.get("redirect_chain") or []
+    lines = [
+        f"Present, schema {version} ({fmt})",
+        f"Original address: {urls.get('original_url') or 'not recorded'}",
+        f"Final address: {urls.get('final_url') or 'not recorded'} "
+        f"({len(chain)} address(es) in the redirect chain)",
+        "Recipe: " + ("recorded" if recipe.get("recorded") is not False
+                      else "not recorded (a capture made before the recipe was recorded)"),
+        "Captured by: " + (f"{app.get('name') or 'PageWitness'} {app.get('version')}"
+                           + (f" (commit {app['commit']})" if app.get("commit") else "")
+                           if app else "a build that was not recorded")
+        + (f"; {browser.get('name') or browser.get('renderer')} {browser.get('version')}"
+           if browser.get("version") else ""),
+        f"Server clock: {clock.get('statement') or clock.get('state')}",
+        f"Egress: {egress.get('statement') or egress.get('fetched_by')}",
+    ]
+    warning = bool(clock.get("beyond_threshold"))
+    if warning:
+        lines.append(f"WARNING: the server clock was off by {clock.get('offset_ms')} ms at capture, "
+                     f"beyond the {clock.get('threshold_ms')} ms threshold the pack states")
+    facts["clock_beyond_threshold"] = warning
+    return CheckResult(name, True, "\n".join(lines), warning=warning, facts=facts)
+
+
+def check_key_status(signature: CheckResult, timestamps: CheckResult | None,
+                     key_states: dict[str, dict]) -> CheckResult | None:
+    """A signer the reader marked retired or compromised (None when it is neither).
+
+    Compromised since D: the pack passes only when a time stamp over its signed contents, from
+    an authority that chains to the supplied trust anchors, is older than D (the contents existed
+    before the key could be misused); the result says so. Otherwise it fails KEY_COMPROMISED."""
+    name = "Signing Key Status"
+    signer = (signature.facts or {}).get("signer") if signature.passed else None
+    state = key_states.get(signer or "")
+    if not state:
+        return None
+    short = f"{signer[:16]}..."
+    if state["status"] == "retired":
+        return CheckResult(name, True, f"Signed by key {short}, retired by rotation: the issuer "
+                           "still lists it for packs it signed while it was active")
+    since = state["since"]
+    facts = (timestamps.facts or {}) if timestamps is not None else {}
+    anchored = bool(timestamps is not None and timestamps.passed and facts.get("anchors_supplied"))
+    stamps = [stamp for stamp in facts.get("stamps") or []
+              if stamp.get("subject") == "casepack_payload_hash" and stamp.get("gen_time")]
+    earliest = min(stamps, key=lambda stamp: stamp["gen_time"]) if stamps else None
+    reported = f"Signed by key {short}, reported compromised since {_utc(since)}"
+    if anchored and earliest and earliest["gen_time"] < since:
+        return CheckResult(
+            name, True,
+            f"{reported}.\nWARNING: this pack still stands: {earliest['authority']} stamped its "
+            f"signed contents at {_utc(earliest['gen_time'])}, before that date, so they existed "
+            "before the key could be misused. Anything this key signed after that date proves "
+            "nothing.", warning=True,
+        )
+    if not anchored:
+        why = ("its time stamps were not verified against trust anchors (--trust-anchors), so "
+               "none can show the pack is older than the compromise")
+    elif not earliest:
+        why = "no time stamp covers its signed contents, so nothing shows it is older than the compromise"
+    else:
+        why = (f"its earliest time stamp over the signed contents, {_utc(earliest['gen_time'])} "
+               f"by {earliest['authority']}, is not before that date")
+    return CheckResult(name, False, f"{reported}: {why}", exit_code=2, status="KEY_COMPROMISED")
 
 
 def _check_warc_digest(value, data: bytes) -> bool | None:
@@ -1141,6 +1872,22 @@ def _compute_casepack_payload_hash(extract_dir: str, manifest: dict) -> str:
     return hashlib.sha256(canonical).hexdigest()
 
 
+def manifest_self_hash_ok(manifest: dict) -> bool | None:
+    """Whether manifest.json still matches the manifest_hash it records (None: it records none).
+
+    The packager hashes the manifest without manifest_hash and signature, as JSON with indent 2
+    and sorted keys; the case builder does the same since LE readiness item 7. Only used to name
+    what changed when the signature fails: it never makes a pack pass or fail on its own.
+    """
+    recorded = manifest.get("manifest_hash")
+    if not isinstance(recorded, str) or len(recorded) != 64:
+        return None
+    body = {key: value for key, value in manifest.items() if key not in ("manifest_hash", "signature")}
+    digest = hashlib.sha256(
+        json.dumps(body, indent=2, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+    return digest == recorded.lower()
+
+
 def _normalize_key_hex(value: str) -> str:
     return value.strip().lower().removeprefix("0x")
 
@@ -1154,10 +1901,64 @@ def load_trusted_keys(public_keys: list[str] | None, trusted_keys_file: str | No
                 line = line.split("#", 1)[0].strip()
                 if line:
                     keys.add(_normalize_key_hex(line))
+    keys = {key.split()[0] if key.split() else key for key in keys}
     for key in keys:
         if len(key) != 64 or any(ch not in "0123456789abcdef" for ch in key):
             raise ValueError(f"Invalid Ed25519 public key (expected 64 hex chars): {key[:20]}...")
     return keys
+
+
+def parse_utc_moment(text: str) -> datetime:
+    """A moment in UTC: "2026-11-01" (00:00 UTC that day) or ISO 8601 with Z or an offset.
+
+    A time without an offset is refused: a compromise date must not depend on a time zone."""
+    value = str(text or "").strip()
+    if len(value) == 10:
+        value += "T00:00:00+00:00"
+    value = value.replace("Z", "+00:00").replace("z", "+00:00")
+    moment = datetime.fromisoformat(value)
+    if moment.tzinfo is None:
+        raise ValueError(f"the moment {text!r} has no offset; write it in UTC, e.g. 2026-11-01T00:00:00Z")
+    return moment.astimezone(timezone.utc)
+
+
+def load_key_states(trusted_keys_file: str | None, compromised: list[str] | None) -> dict[str, dict]:
+    """What the reader says of the pinned keys beyond "trusted" (docs/VERIFIER.md, key lifecycle).
+
+    In --trusted-keys a line may say ``<hex> retired`` or ``<hex> compromised <UTC moment>``;
+    --compromised-key takes ``<hex>@<UTC moment>``. A compromised key is trusted only for packs
+    whose signed contents an anchored time stamp shows existed before that moment."""
+    states: dict[str, dict] = {}
+
+    def add(key: str, words: list[str], where: str) -> None:
+        key = _normalize_key_hex(key)
+        if len(key) != 64 or any(ch not in "0123456789abcdef" for ch in key):
+            raise ValueError(f"Invalid Ed25519 public key in {where}: {key[:20]}...")
+        if not words:
+            return
+        if words[0] == "retired" and len(words) == 1:
+            states.setdefault(key, {"status": "retired"})
+        elif words[0] == "compromised" and len(words) == 2:
+            since = parse_utc_moment(words[1])
+            earlier = states.get(key, {}).get("since")
+            states[key] = {"status": "compromised", "since": min(since, earlier) if earlier else since}
+        else:
+            raise ValueError(f"{where}: expected '<key>', '<key> retired' or "
+                             f"'<key> compromised <UTC moment>', got {' '.join(words)!r}")
+
+    if trusted_keys_file:
+        with open(trusted_keys_file, encoding="utf-8") as handle:
+            for line in handle:
+                parts = line.split("#", 1)[0].split()
+                if parts:
+                    add(parts[0], [parts[1].lower(), *parts[2:]] if len(parts) > 1 else [],
+                        trusted_keys_file)
+    for value in compromised or []:
+        key, _, since = str(value).partition("@")
+        if not since:
+            raise ValueError(f"--compromised-key expects <hex>@<UTC moment>, got {value!r}")
+        add(key, ["compromised", since], "--compromised-key")
+    return states
 
 
 def check_signature(
@@ -1212,10 +2013,15 @@ def check_signature(
 
     recomputed_payload_hash = _compute_casepack_payload_hash(extract_dir, manifest)
     if recomputed_payload_hash != payload_hash_hex:
+        # Which part changed: the manifest itself when its own recorded hash no longer holds,
+        # otherwise another signed file (or the manifest with its hash restated).
+        edited = manifest_self_hash_ok(manifest) is False
         return CheckResult(
             "Ed25519 Signature", False,
-            f"payload_hash mismatch: computed={recomputed_payload_hash[:16]}... vs signed={payload_hash_hex[:16]}...",
-            exit_code=2
+            f"payload_hash mismatch: computed={recomputed_payload_hash[:16]}... vs signed={payload_hash_hex[:16]}..."
+            + ("\nmanifest.json no longer matches its own manifest_hash: the manifest was edited"
+               if edited else ""),
+            exit_code=2, status="MANIFEST_EDITED" if edited else "SIGNED_CONTENT_CHANGED",
         )
 
     try:
@@ -1234,6 +2040,7 @@ def check_signature(
         return CheckResult("Ed25519 Signature", False, f"INVALID: {e}", exit_code=2)
 
     fingerprint = hashlib.sha256(bytes.fromhex(pub_hex)).hexdigest()[:16]
+    signer = {"signer": _normalize_key_hex(pub_hex)}
     if trusted_keys:
         if _normalize_key_hex(pub_hex) not in trusted_keys:
             return CheckResult(
@@ -1245,7 +2052,8 @@ def check_signature(
             )
         return CheckResult(
             "Ed25519 Signature", True,
-            f"Valid signature by trusted key {pub_hex[:16]}... (fingerprint {fingerprint})"
+            f"Valid signature by trusted key {pub_hex[:16]}... (fingerprint {fingerprint})",
+            facts=signer,
         )
     if allow_unpinned:
         return CheckResult(
@@ -1253,7 +2061,7 @@ def check_signature(
             f"Valid payload hash signature (pubkey: {pub_hex[:16]}...)\n"
             "WARNING: signer NOT authenticated - the public key comes from the package itself "
             "(allowed by --allow-unpinned-key).",
-            warning=True,
+            warning=True, facts=signer,
         )
     return CheckResult(
         "Ed25519 Signature", False,
@@ -1408,6 +2216,17 @@ _RSA_SIG_HASH = {
 }
 
 
+def _authority_name(cert) -> str:
+    """The organization a TSA certificate names (O), else its common name: "DigiCert, Inc."."""
+    from cryptography.x509.oid import NameOID
+
+    for oid in (NameOID.ORGANIZATION_NAME, NameOID.COMMON_NAME):
+        values = cert.subject.get_attributes_for_oid(oid)
+        if values and str(values[0].value).strip():
+            return str(values[0].value).strip()
+    return cert.subject.rfc4514_string()
+
+
 def verify_timestamp_token(token_der: bytes, expected_imprint: bytes, anchors: list | None = None):
     """Cryptographically verify an RFC3161 TimeStampToken.
 
@@ -1416,7 +2235,7 @@ def verify_timestamp_token(token_der: bytes, expected_imprint: bytes, anchors: l
     timeStamping EKU and validity at genTime, and - when anchors are given -
     a certificate path from the signer to a trust anchor.
 
-    Returns (ok, detail, info) where info has gen_time / tsa / anchored.
+    Returns (ok, detail, info) where info has gen_time / tsa / authority / anchored.
     """
     from asn1crypto import cms, tsp
     from cryptography import x509
@@ -1526,6 +2345,8 @@ def verify_timestamp_token(token_der: bytes, expected_imprint: bytes, anchors: l
     if not (signer_cert.not_valid_before_utc <= gen_time <= signer_cert.not_valid_after_utc):
         return False, "genTime is outside the TSA certificate validity period", info
     info["tsa"] = info["tsa"] or signer_cert.subject.rfc4514_string()
+    # Named from the certificate that signed the token, not from timestamps.json (unsigned).
+    info["authority"] = _authority_name(signer_cert)
 
     if anchor_certs:
         pool = embedded + anchor_certs
@@ -1583,21 +2404,144 @@ MAX_PROOF_DELAY = timedelta(hours=48)
 PROOF_CLOCK_SKEW = timedelta(minutes=10)
 
 
+def _claimed_moment(entry: dict) -> datetime | None:
+    """The time an audit entry says it was written, as an aware datetime."""
+    claimed = str((entry.get("full_entry") or entry).get("timestamp_utc") or "")
+    if not claimed:
+        return None
+    moment = datetime.fromisoformat(claimed.replace("Z", "+00:00"))
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+
+
 def _record_proof_delay(entry: dict, info: dict, delays: list[timedelta]) -> None:
     """How long after an entry's claimed time the external timestamp was issued."""
-    claimed = str((entry.get("full_entry") or entry).get("timestamp_utc") or "")
+    moment = _claimed_moment(entry)
     proven = info.get("gen_time")
-    if not claimed or proven is None:
+    if moment is None or proven is None:
         return
-    moment = datetime.fromisoformat(claimed.replace("Z", "+00:00"))
-    moment = moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
     delays.append(proven - moment)
 
 
-def check_audit_entry_timestamps(extract_dir: str, anchors: list | None):
+def _record_capture_proof(
+    entry: dict, info: dict, captured: list[tuple[datetime, str, timedelta]]
+) -> None:
+    """A proven CAPTURED entry: when the outside timestamp saw it, by whom, how late."""
+    full = entry.get("full_entry") or entry
+    moment = _claimed_moment(entry)
+    action = entry.get("action") or full.get("action")
+    if action != "CAPTURED" or moment is None or info.get("gen_time") is None:
+        return
+    captured.append((info["gen_time"], str(info.get("tsa") or "?"), info["gen_time"] - moment))
+
+
+def _duration(delta: timedelta) -> str:
+    seconds = max(0, round(delta.total_seconds()))
+    if seconds < 120:
+        return f"{seconds} s"
+    if seconds < 7200:
+        return f"{round(seconds / 60)} min"
+    return f"{round(seconds / 3600)} h"
+
+
+def capture_time_note(captured: list[tuple[datetime, str, timedelta]]) -> str | None:
+    """When an outside authority saw the captured files' fingerprints.
+
+    Each CAPTURED audit entry records one stored file's SHA-256, and the issuer anchors new
+    entries within minutes. So this proves the capture time itself; the package timestamps
+    only prove that the pack existed when it was exported, which can be much later.
+    """
+    if not captured:
+        return None
+    latest = max(captured, key=lambda item: item[0])
+    slowest = max(item[2] for item in captured)
+    return (
+        f"capture time: the fingerprints of {len(captured)} captured file(s) were timestamped by "
+        f"{latest[1]} by {latest[0]:%Y-%m-%d %H:%M:%S} UTC, at most {_duration(slowest)} after "
+        "the times the capture recorded"
+    )
+
+
+def _stamp(subject: str, info: dict) -> dict:
+    """One verified time stamp: what it covers, the authority that signed it, and when."""
+    return {
+        "subject": subject,
+        "authority": str(info.get("authority") or info.get("tsa") or "an unnamed authority"),
+        "gen_time": info.get("gen_time"),
+    }
+
+
+# What each kind of stamp covers, in the order a reader needs them.
+TIME_SUBJECTS = {
+    "casepack_payload_hash": "The pack's signed contents",
+    "audit_chain_final_hash": "The audit chain (its last entry)",
+    "audit_entries": "The capture's audit entries (stamped in batches)",
+}
+TIME_MEANING = (
+    "A time stamp proves only that the stamped data existed no later than the time shown. "
+    "It does not prove when the page was published, who published it, or that it is true."
+)
+
+
+def _utc(moment) -> str:
+    return f"{moment:%Y-%m-%d %H:%M:%S} UTC" if moment else "time not stated"
+
+
+def _authorities(stamps: list[dict]) -> str:
+    """"2 authorities: DigiCert, Inc. (2026-11-16 10:00:01 UTC); Sectigo Limited (...)"."""
+    times: dict[str, list] = {}
+    for stamp in stamps:
+        times.setdefault(stamp["authority"], []).append(stamp["gen_time"])
+    parts = []
+    for authority, moments in times.items():
+        known = sorted(moment for moment in moments if moment)
+        when = _utc(known[0] if known else None)
+        if len(known) > 1 and known[-1] != known[0]:
+            when = f"{_utc(known[0])} to {_utc(known[-1])}"
+        parts.append(f"{authority} ({when})")
+    count = len(times)
+    return f"{count} authorit{'y' if count == 1 else 'ies'}: " + "; ".join(parts)
+
+
+def time_evidence_lines(facts: dict) -> list[str]:
+    """Per covered part, which authorities stamped it: only what the verified tokens show."""
+    stamps = facts.get("stamps") or []
+    lines = []
+    for subject, label in TIME_SUBJECTS.items():
+        chosen = [stamp for stamp in stamps if stamp["subject"] == subject]
+        if chosen:
+            lines.append(f"{label}: stamped by {_authorities(chosen)}")
+    legacy = [stamp for stamp in stamps if stamp["subject"] not in TIME_SUBJECTS]
+    if legacy:
+        lines.append("Older stamps not bound to the signed contents: stamped by "
+                     + _authorities(legacy))
+    return lines
+
+
+def _anchor_line(facts: dict) -> str:
+    if facts.get("anchors_supplied"):
+        return "Every authority above chains to the trust anchors you supplied."
+    return ("No trust anchors were supplied (--trust-anchors), so these names are as the tokens' "
+            "own certificates state them: they are not authenticated.")
+
+
+def check_time_evidence(timestamps: CheckResult) -> CheckResult | None:
+    """Which authorities stamped this pack, in plain words; None when timestamps failed."""
+    if not timestamps.passed:
+        return None
+    lines = time_evidence_lines(timestamps.facts) or [
+        "No verified time stamp in this pack (accepted by --allow-no-timestamps)."
+    ]
+    return CheckResult("Time Evidence", True,
+                       "\n".join([*lines, _anchor_line(timestamps.facts), TIME_MEANING]))
+
+
+def check_audit_entry_timestamps(
+    extract_dir: str, anchors: list | None, stamps: list | None = None
+):
     """Verify per-entry audit timestamp proofs in audit_chain.json.
 
-    Returns (verified_entries, total_entries, failures, notes). Two proof forms:
+    Returns (verified_entries, total_entries, failures, notes); each verified token is added
+    to ``stamps`` when given (who stamped, when). Two proof forms:
     a batch anchor (``timestamp_proof`` + ``timestamp_anchors``: the entry hash
     folds up its Merkle path to a root that a verified RFC3161 token covers) and
     the legacy per-entry ``timestamp_token_base64`` whose imprint is the entry
@@ -1618,6 +2562,7 @@ def check_audit_entry_timestamps(extract_dir: str, anchors: list | None):
     notes: list[str] = []
     batch_results: dict[str, tuple[bool, str, dict]] = {}
     delays: list[timedelta] = []
+    captured: list[tuple[datetime, str, timedelta]] = []
     verified = 0
     for entry in entries:
         if not isinstance(entry, dict):
@@ -1644,11 +2589,14 @@ def check_audit_entry_timestamps(extract_dir: str, anchors: list | None):
                     batch_results[batch_id] = verify_timestamp_token(
                         token_der, bytes.fromhex(root_hex), anchors
                     )
+                    if batch_results[batch_id][0] and stamps is not None:
+                        stamps.append(_stamp("audit_entries", batch_results[batch_id][2]))
                 ok, detail, info = batch_results[batch_id]
                 if not ok:
                     raise ValueError(f"anchor batch token: {detail}")
                 verified += 1
                 _record_proof_delay(entry, info, delays)
+                _record_capture_proof(entry, info, captured)
             elif legacy:
                 token_der = base64.b64decode(str(legacy), validate=True)
                 ok, detail, info = verify_timestamp_token(
@@ -1656,8 +2604,11 @@ def check_audit_entry_timestamps(extract_dir: str, anchors: list | None):
                 )
                 if not ok:
                     raise ValueError(f"per-entry token: {detail}")
+                if stamps is not None:
+                    stamps.append(_stamp("audit_entries", info))
                 verified += 1
                 _record_proof_delay(entry, info, delays)
+                _record_capture_proof(entry, info, captured)
         except Exception as e:
             failures.append(f"audit entry seq {seq}: {e}")
     unproven = len(entries) - verified - len(failures)
@@ -1666,6 +2617,9 @@ def check_audit_entry_timestamps(extract_dir: str, anchors: list | None):
             f"audit entries: {verified}/{len(entries)} carry a verified RFC3161 proof"
             + (f" ({len(batch_results)} batch anchor(s))" if batch_results else "")
         )
+    capture_note = capture_time_note(captured)
+    if capture_note:
+        notes.append(capture_note)
     if unproven > 0:
         notes.append(
             f"WARNING: {unproven} of {len(entries)} audit entries have no external timestamp, "
@@ -1699,6 +2653,28 @@ def check_rfc3161_tokens(
         except Exception as e:
             return CheckResult(name, False, f"Cannot read timestamps.json: {e}", exit_code=1)
         tokens = ts_data.get("tokens", []) if isinstance(ts_data, dict) else []
+    if not isinstance(tokens, list) or not all(isinstance(t, dict) for t in tokens):
+        return CheckResult(name, False, "timestamps.json tokens must be a list of objects",
+                           exit_code=4)
+
+    # Tokens are added after signing, so the signature does not cover timestamps.json or
+    # timestamp_tokens/: a file there that timestamps.json does not list would travel with the
+    # pack unchecked by anything.
+    listed = [PurePosixPath(str(t.get("token_file") or "").replace("\\", "/")).as_posix()
+              for t in tokens]
+    unlisted = []
+    for root, _dirs, files in os.walk(os.path.join(extract_dir, "timestamp_tokens")):
+        for filename in files:
+            rel = os.path.relpath(os.path.join(root, filename), extract_dir).replace(os.sep, "/")
+            if rel not in listed:
+                unlisted.append(rel)
+    if unlisted:
+        return CheckResult(
+            name, False,
+            "Files under timestamp_tokens/ that timestamps.json does not list: "
+            + ", ".join(sorted(unlisted)[:10]),
+            exit_code=2,
+        )
 
     try:
         import asn1crypto  # noqa: F401
@@ -1719,8 +2695,10 @@ def check_rfc3161_tokens(
 
     # Audit-entry proofs are checked even when the package-level token is absent:
     # a proof that is present must be valid.
+    stamps: list[dict] = []
+    facts = {"stamps": stamps, "anchors_supplied": anchors is not None}
     _entry_verified, _entry_total, entry_failures, entry_notes = check_audit_entry_timestamps(
-        extract_dir, anchors
+        extract_dir, anchors, stamps
     )
     if entry_failures:
         return CheckResult(
@@ -1736,7 +2714,7 @@ def check_rfc3161_tokens(
                 name, True,
                 "WARNING: no package-level RFC3161 timestamp in bundle (allowed by "
                 "--allow-no-timestamps)" + "".join("\n" + note for note in entry_notes),
-                warning=True,
+                warning=True, facts=facts,
             )
         return CheckResult(
             name, False,
@@ -1764,8 +2742,12 @@ def check_rfc3161_tokens(
         sha256_hex = str(token_info.get("sha256_hex") or "").lower()
         token_file = str(token_info.get("token_file") or "")
         normalized = PurePosixPath(token_file.replace("\\", "/"))
-        if not token_file or normalized.is_absolute() or ".." in normalized.parts:
+        if not token_file or normalized.is_absolute() or ".." in normalized.parts \
+                or normalized.parts[:1] != ("timestamp_tokens",):
             failures.append(f"{subject}: invalid token_file path")
+            continue
+        if listed.count(normalized.as_posix()) > 1:
+            failures.append(f"{subject}: {token_file} is listed more than once")
             continue
         token_path = os.path.join(extract_dir, *normalized.parts)
         if not os.path.isfile(token_path):
@@ -1796,6 +2778,7 @@ def check_rfc3161_tokens(
         verified += 1
         if subject in bound_values:
             bound += 1
+        stamps.append(_stamp(subject, info))
         notes.append(f"{subject}: {info.get('gen_time')} by {info.get('tsa')}")
 
     if failures:
@@ -1819,11 +2802,11 @@ def check_rfc3161_tokens(
             name, True,
             detail + "\nWARNING: TSA certificate not anchored; supply --trust-anchors to "
             "authenticate the timestamp authority",
-            warning=True,
+            warning=True, facts=facts,
         )
     return CheckResult(
         name, True, detail + "\nTSA certificate chains to a supplied trust anchor",
-        warning=entry_warning,
+        warning=entry_warning, facts=facts,
     )
 
 
@@ -1974,45 +2957,74 @@ def _load_anchor_file(trust_anchors: str | None):
     return _load_pem_certificates(trust_anchors) if trust_anchors else None
 
 
-def verify_checkpoint_record(record, trusted_keys: set[str], anchors):
+def verify_checkpoint_record(record, trusted_keys: set[str], anchors, key_states=None):
     """One public audit checkpoint: digest, issuer signature and RFC3161 token.
 
     The issuer signs the 32-byte SHA-256 digest of the canonical document and the
     TSA timestamps the same digest. Returns (ok, detail, document, warning).
+
+    A checkpoint signed by a key the reader marked compromised (``key_states``) is accepted
+    only when its token chains to the trust anchors and is older than the compromise, the rule
+    for Case Packs; otherwise the detail starts with "KEY_COMPROMISED".
     """
+    ok, detail, document, warn, _info = _checkpoint_core(record, trusted_keys, anchors, key_states)
+    return ok, detail, document, warn
+
+
+def _checkpoint_core(record, trusted_keys: set[str], anchors, key_states=None):
+    """verify_checkpoint_record, also returning the token's facts (gen_time, authority)."""
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
     if not isinstance(record, dict) or not isinstance(record.get("document"), dict):
-        return False, "malformed checkpoint record", None, False
+        return False, "malformed checkpoint record", None, False, {}
     document = record["document"]
     if document.get("format") != CHECKPOINT_FORMAT:
-        return False, f"unsupported format {document.get('format')!r}", None, False
+        return False, f"unsupported format {document.get('format')!r}", None, False, {}
     digest = hashlib.sha256(_checkpoint_bytes(document)).digest()
     if digest.hex() != str(record.get("digest_sha256") or "").lower():
-        return False, "digest does not match the document", None, False
+        return False, "digest does not match the document", None, False, {}
     key_hex = _normalize_key_hex(str(record.get("public_key_hex") or ""))
     try:
         Ed25519PublicKey.from_public_bytes(bytes.fromhex(key_hex)).verify(
             bytes.fromhex(str(record.get("signature_hex") or "")), digest
         )
     except Exception:
-        return False, "issuer signature is invalid", None, False
+        return False, "issuer signature is invalid", None, False, {}
     if trusted_keys and key_hex not in trusted_keys:
-        return False, f"signed by untrusted key {key_hex[:16]}...", None, False
+        return False, f"signed by untrusted key {key_hex[:16]}...", None, False, {}
     try:
         token_der = base64.b64decode(str(record.get("timestamp_token_base64") or ""), validate=True)
     except Exception:
-        return False, "timestamp token is not valid base64", None, False
+        return False, "timestamp token is not valid base64", None, False, {}
     ok, detail, info = verify_timestamp_token(token_der, digest, anchors)
     if not ok:
-        return False, f"timestamp: {detail}", None, False
-    when = info.get("gen_time") if isinstance(info, dict) else None
+        return False, f"timestamp: {detail}", None, False, {}
+    info = info if isinstance(info, dict) else {}
+    when = info.get("gen_time")
+    state = (key_states or {}).get(key_hex)
+    if state and state.get("status") == "compromised":
+        since = state["since"]
+        reported = f"KEY_COMPROMISED: signed by key {key_hex[:16]}..., reported compromised since {_utc(since)}"
+        if anchors is None or not info.get("anchored"):
+            return False, (f"{reported}; its time stamp was not verified against trust anchors "
+                           "(--trust-anchors), so nothing shows it is older"), None, False, info
+        if when is None or when >= since:
+            return False, (f"{reported}; its time stamp ({_utc(when)}) is not before that"), \
+                None, False, info
+        detail = (f"signed and timestamped at {when}, before key {key_hex[:16]}... was reported "
+                  f"compromised ({_utc(since)})")
+        return True, detail, document, not trusted_keys, info
     detail = f"signed and timestamped{f' at {when}' if when else ''}"
-    return True, detail, document, not trusted_keys
+    return True, detail, document, not trusted_keys, info
+
+
+def _checkpoint_failure_status(failures: list[str]) -> str:
+    return "KEY_COMPROMISED" if any("KEY_COMPROMISED" in line for line in failures) else ""
 
 
 def check_public_checkpoints(
-    extract_dir: str, trusted_keys: set[str], trust_anchors: str | None = None
+    extract_dir: str, trusted_keys: set[str], trust_anchors: str | None = None,
+    key_states: dict | None = None,
 ) -> CheckResult:
     """Every audit anchor batch that cites a public checkpoint is listed in it, unchanged."""
     name = "Public Audit Checkpoints"
@@ -2035,7 +3047,9 @@ def check_public_checkpoints(
     documents: dict[int, dict] = {}
     unpinned = False
     for record in records:
-        ok, detail, document, warn = verify_checkpoint_record(record, trusted_keys, anchors)
+        ok, detail, document, warn = verify_checkpoint_record(
+            record, trusted_keys, anchors, key_states
+        )
         if not ok:
             seq = record.get("sequence") if isinstance(record, dict) else "?"
             failures.append(f"checkpoint {seq}: {detail}")
@@ -2074,7 +3088,8 @@ def check_public_checkpoints(
         published += 1
     if failures:
         return CheckResult(
-            name, False, f"{len(failures)} problem(s):\n" + "\n".join(failures), exit_code=3
+            name, False, f"{len(failures)} problem(s):\n" + "\n".join(failures), exit_code=3,
+            status=_checkpoint_failure_status(failures),
         )
     detail = (
         f"{published}/{len(batches)} audit anchor batch(es) listed in signed, timestamped "
@@ -2090,7 +3105,8 @@ def check_public_checkpoints(
     return CheckResult(name, True, detail, warning=bool(pending) or unpinned)
 
 
-def verify_checkpoint_log(path: str, trusted_keys: set[str], trust_anchors: str | None):
+def verify_checkpoint_log(path: str, trusted_keys: set[str], trust_anchors: str | None,
+                          key_states: dict | None = None):
     """A downloaded public checkpoint log: every record valid and the chain unbroken.
 
     Returns (CheckResult, {sequence: digest}).
@@ -2113,7 +3129,9 @@ def verify_checkpoint_log(path: str, trusted_keys: set[str], trust_anchors: str 
     unpinned = False
     last_document = None
     for record in records:
-        ok, detail, document, warn = verify_checkpoint_record(record, trusted_keys, anchors)
+        ok, detail, document, warn = verify_checkpoint_record(
+            record, trusted_keys, anchors, key_states
+        )
         if not ok:
             failures.append(f"checkpoint {record.get('sequence')}: {detail}")
             previous = None
@@ -2132,7 +3150,8 @@ def verify_checkpoint_log(path: str, trusted_keys: set[str], trust_anchors: str 
         last_document = document
     if failures:
         return CheckResult(
-            name, False, f"{len(failures)} problem(s):\n" + "\n".join(failures), exit_code=3
+            name, False, f"{len(failures)} problem(s):\n" + "\n".join(failures), exit_code=3,
+            status=_checkpoint_failure_status(failures),
         ), digests
     first, last = min(digests), max(digests)
     totals = (last_document or {}).get("totals") or {}
@@ -2145,6 +3164,137 @@ def verify_checkpoint_log(path: str, trusted_keys: set[str], trust_anchors: str 
     if unpinned:
         detail += "\nWARNING: checkpoint signer not pinned - re-run with --public-key <issuer key>"
     return CheckResult(name, True, detail, warning=unpinned), digests
+
+
+RECEIPT_FORMAT = "sentinel-data-receipt/1"
+RECEIPT_INCLUSION_FORMAT = "sentinel-receipt-inclusion/1"
+
+
+def _receipt_items_digest(items: list) -> str:
+    lines = sorted(f"{i.get('table')}:{i.get('id')}:{i.get('sha256') or ''}"
+                   for i in items if isinstance(i, dict))
+    return hashlib.sha256("\n".join(lines).encode()).hexdigest()
+
+
+def verify_receipt_file(path: str, trusted_keys: set[str], key_states: dict | None,
+                        trust_anchors: str | None, allow_unpinned: bool = False,
+                        log_digests: dict[int, str] | None = None) -> CheckResult:
+    """A signed data receipt (the issuer's API answer for one receipt, saved as a file).
+
+    Checks the document's SHA-256, the Ed25519 signature over it by a pinned key, the item list
+    against items_sha256 when the document lists every item, and - once the receipt was
+    published - its inclusion path to the ``receipts`` root of a public checkpoint that is
+    itself signed and timestamped (and, with --checkpoints, the same as in the public log). A
+    receipt signed by a key reported compromised stands only when that checkpoint's anchored
+    stamp is older than the compromise.
+    """
+    name = "Data Receipt"
+    try:
+        data = _load_json(path)
+        anchors = _load_anchor_file(trust_anchors)
+    except Exception as e:
+        return CheckResult(name, False, f"Cannot read inputs: {e}", exit_code=1)
+    document = data.get("document") if isinstance(data, dict) else None
+    if not isinstance(document, dict) or document.get("format") != RECEIPT_FORMAT:
+        return CheckResult(name, False, "not a sentinel-data-receipt/1 record", exit_code=1,
+                           status="FORMAT_INVALID")
+    digest = hashlib.sha256(_checkpoint_bytes(document)).digest()
+    lines = [f"Receipt {document.get('receipt_id')} ({document.get('kind')}, "
+             f"issued {document.get('issued_at')})"]
+    if digest.hex() != str(data.get("document_sha256") or "").lower():
+        return CheckResult(name, False, "the receipt document no longer matches its SHA-256",
+                           exit_code=2, status="SIGNED_CONTENT_CHANGED")
+    if document.get("items_listed") == document.get("items_count"):
+        if _receipt_items_digest(document.get("items") or []) != document.get("items_sha256"):
+            return CheckResult(name, False, "the item list does not match items_sha256",
+                               exit_code=2, status="CONTENT_INCONSISTENT")
+        lines.append(f"{document.get('items_count')} item(s), list matches items_sha256")
+    else:
+        lines.append(f"{document.get('items_listed')} of {document.get('items_count')} item(s) "
+                     "listed; items_sha256 covers all of them and cannot be checked here")
+    key_hex = _normalize_key_hex(str(data.get("public_key_hex") or ""))
+    signature_hex = str(data.get("signature_hex") or "")
+    warning = False
+    if not signature_hex or not key_hex:
+        return CheckResult(name, False, "the receipt is not signed (no key on the issuing server)",
+                           exit_code=2, status="UNSIGNED")
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+        Ed25519PublicKey.from_public_bytes(bytes.fromhex(key_hex)).verify(
+            bytes.fromhex(signature_hex), digest)
+    except ImportError:
+        return CheckResult(name, False, "The 'cryptography' package is required to verify "
+                           "signatures (pip install cryptography)", exit_code=1)
+    except Exception:
+        return CheckResult(name, False, "INVALID: the receipt signature does not verify",
+                           exit_code=2, status="BAD_SIGNATURE")
+    if trusted_keys and key_hex not in trusted_keys:
+        return CheckResult(name, False, f"UNTRUSTED SIGNER: signed by key {key_hex[:16]}..., "
+                           "not one of the pinned keys", exit_code=2, status="WRONG_KEY")
+    if not trusted_keys:
+        if not allow_unpinned:
+            return CheckResult(name, False, f"SIGNER UNKNOWN: signed by key {key_hex[:16]}... "
+                               "that came with the receipt; re-run with --public-key <issuer key>",
+                               exit_code=6, status="SIGNER_UNKNOWN")
+        lines.append("WARNING: signer NOT authenticated (--allow-unpinned-key)")
+        warning = True
+    lines.append(f"Signed by key {key_hex[:16]}...")
+
+    inclusion = data.get("inclusion")
+    compromised = (key_states or {}).get(key_hex, {})
+    compromised_since = compromised.get("since") if compromised.get("status") == "compromised" else None
+    if not inclusion:
+        if compromised_since:
+            return CheckResult(name, False, f"KEY_COMPROMISED: signed by key {key_hex[:16]}..., "
+                               f"reported compromised since {_utc(compromised_since)}, and not in a "
+                               "public checkpoint that shows it is older", exit_code=2,
+                               status="KEY_COMPROMISED")
+        lines.append("WARNING: not yet in a public checkpoint; fetch the receipt again after the "
+                     "next daily checkpoint to prove when it existed")
+        return CheckResult(name, True, "\n".join(lines), warning=True)
+    if not isinstance(inclusion, dict) or inclusion.get("format") != RECEIPT_INCLUSION_FORMAT:
+        return CheckResult(name, False, "unsupported inclusion proof", exit_code=3,
+                           status="FORMAT_INVALID")
+    record = inclusion.get("checkpoint")
+    ok, detail, checkpoint, warn, info = _checkpoint_core(record, trusted_keys, anchors, key_states)
+    sequence = record.get("sequence") if isinstance(record, dict) else "?"
+    if not ok:
+        return CheckResult(name, False, f"checkpoint {sequence}: {detail}", exit_code=3,
+                           status=_checkpoint_failure_status([detail]) or "AUDIT_CHAIN_BROKEN")
+    sequence = checkpoint.get("sequence")  # the signed number, not the record's label
+    committed = checkpoint.get("receipts") if isinstance(checkpoint.get("receipts"), dict) else {}
+    try:
+        root = merkle_root_from_path(digest.hex(), inclusion.get("path") or []).hex()
+    except (ValueError, TypeError):
+        root = None
+    if inclusion.get("leaf") != digest.hex() or root is None or root != committed.get("root"):
+        return CheckResult(name, False, f"the inclusion path does not lead to the receipts root of "
+                           f"checkpoint {sequence}: the receipt was not published there",
+                           exit_code=3, status="AUDIT_CHAIN_BROKEN")
+    if log_digests is not None:
+        if sequence not in log_digests:
+            lines.append(f"WARNING: checkpoint {sequence} is not in the supplied log")
+            warning = True
+        elif log_digests[sequence] != str(record.get("digest_sha256") or "").lower():
+            return CheckResult(name, False, f"checkpoint {sequence} differs from the public log",
+                               exit_code=3, status="AUDIT_CHAIN_BROKEN")
+    when = info.get("gen_time")
+    if compromised_since:
+        if anchors is None or not info.get("anchored") or when is None or when >= compromised_since:
+            return CheckResult(name, False, f"KEY_COMPROMISED: signed by key {key_hex[:16]}..., "
+                               f"reported compromised since {_utc(compromised_since)}; checkpoint "
+                               f"{sequence} does not show it is older", exit_code=2,
+                               status="KEY_COMPROMISED")
+        lines.append(f"WARNING: the key is reported compromised since {_utc(compromised_since)}; "
+                     "this receipt stands because checkpoint "
+                     f"{sequence} published it at {_utc(when)}, before that")
+        warning = True
+    lines.append(f"Published in public checkpoint {sequence} ({detail})")
+    if warn:
+        lines.append("WARNING: checkpoint signer not pinned - re-run with --public-key <issuer key>")
+        warning = True
+    return CheckResult(name, True, "\n".join(lines), warning=warning)
 
 
 def check_pack_against_log(zip_path: str, log_digests: dict[int, str]) -> CheckResult:
@@ -2302,37 +3452,48 @@ def verify_event_package(zip_path: str, args, trusted_keys: set[str]) -> Verific
 
         # Case Pack 1.4 declared capture outcome
         report.checks.append(check_capture_outcome(tmpdir))
+        # Case Pack 1.7 how every item was captured (warns when a 1.7 pack leaves it out)
+        report.checks.append(check_capture_provenance(tmpdir))
+        # The provenance block: present or not, its schema, and (schema 2) that it agrees
+        report.checks.append(check_provenance_record(tmpdir))
         report.checks.append(check_evidence_against_audit(tmpdir))
 
         # Case Pack 1.6 derived files: listed, never counted as evidence, never a failure
         report.checks.append(check_derived_files(tmpdir))
 
         # Ed25519 Signature (strict by default)
-        report.checks.append(
-            check_signature(
-                zip_path, tmpdir,
-                allow_unsigned=args.allow_unsigned,
-                trusted_keys=trusted_keys,
-                allow_unpinned=args.allow_unpinned_key,
-            )
+        signature = check_signature(
+            zip_path, tmpdir,
+            allow_unsigned=args.allow_unsigned,
+            trusted_keys=trusted_keys,
+            allow_unpinned=args.allow_unpinned_key,
         )
+        report.checks.append(signature)
 
         # Audit chain
         report.checks.append(check_audit_chain(tmpdir))
 
         # RFC3161 timestamps (strict by default)
-        report.checks.append(
-            check_rfc3161_tokens(
-                tmpdir, args.trust_anchors, allow_no_timestamps=args.allow_no_timestamps
-            )
+        timestamps = check_rfc3161_tokens(
+            tmpdir, args.trust_anchors, allow_no_timestamps=args.allow_no_timestamps
         )
+        report.checks.append(timestamps)
+        # A signer the reader marked retired or compromised (judged on the anchored stamps)
+        key_status = check_key_status(signature, timestamps, getattr(args, "key_states", None) or {})
+        if key_status:
+            report.checks.append(key_status)
 
         # WORM proof (strict by default)
         report.checks.append(
-            check_public_checkpoints(tmpdir, trusted_keys, trust_anchors=args.trust_anchors)
+            check_public_checkpoints(tmpdir, trusted_keys, trust_anchors=args.trust_anchors,
+                                     key_states=getattr(args, "key_states", None) or {})
         )
         report.checks.append(check_bitcoin_proofs(tmpdir))
         report.checks.append(check_worm_proof(tmpdir, allow_no_worm=args.allow_no_worm))
+        # Which authorities stamped what, in plain words: said only of a pack that verified
+        time_evidence = check_time_evidence(timestamps)
+        if time_evidence and report.all_passed:
+            report.checks.append(time_evidence)
 
     return report
 
@@ -2413,13 +3574,24 @@ def check_case_manifest(extract_dir: str):
     ), events
 
 
+def _first_reason(detail: str) -> str:
+    """The first line of a failure, with the reason itself when that line only counts them."""
+    lines = [line.strip() for line in detail.splitlines() if line.strip()]
+    if not lines:
+        return "failed"
+    if lines[0].endswith(":") and len(lines) > 1:
+        return f"{lines[0]} {lines[1]}"
+    return lines[0]
+
+
 def _summarize_event(event_id: str, nested: VerificationReport) -> CheckResult:
     failed = [c for c in nested.checks if not c.passed]
     warned = [c for c in nested.checks if c.passed and c.warning]
     if failed:
-        detail = "\n".join(f"{c.name}: {c.detail.splitlines()[0] if c.detail else 'failed'}"
-                           for c in failed)
-        return CheckResult(f"Event {event_id}", False, detail, exit_code=nested.worst_exit_code)
+        detail = "\n".join(f"{c.name}: {_first_reason(c.detail)}" for c in failed)
+        detail += f"\nstatus {nested.status}"
+        return CheckResult(f"Event {event_id}", False, detail, exit_code=nested.worst_exit_code,
+                           status=nested.status)
     detail = f"{len(nested.checks)} checks passed"
     if warned:
         detail += " (warnings: " + ", ".join(c.name for c in warned) + ")"
@@ -2450,14 +3622,21 @@ def verify_case_package(zip_path: str, args, trusted_keys: set[str]) -> Verifica
         report.checks.append(manifest_check)
         if not manifest_check.passed:
             return report
-        report.checks.append(
-            check_signature(zip_path, tmpdir, allow_unsigned=args.allow_unsigned,
-                            trusted_keys=trusted_keys, allow_unpinned=args.allow_unpinned_key)
-        )
-        report.checks.append(
-            check_rfc3161_tokens(tmpdir, args.trust_anchors,
-                                 allow_no_timestamps=args.allow_no_timestamps)
-        )
+        case_signature = check_signature(zip_path, tmpdir, allow_unsigned=args.allow_unsigned,
+                                         trusted_keys=trusted_keys,
+                                         allow_unpinned=args.allow_unpinned_key)
+        report.checks.append(case_signature)
+        case_timestamps = check_rfc3161_tokens(tmpdir, args.trust_anchors,
+                                               allow_no_timestamps=args.allow_no_timestamps)
+        report.checks.append(case_timestamps)
+        key_status = check_key_status(case_signature, case_timestamps,
+                                      getattr(args, "key_states", None) or {})
+        if key_status:
+            report.checks.append(key_status)
+        case_stamps = [stamp for stamp in case_timestamps.facts.get("stamps") or []
+                       if stamp["subject"] == "casepack_payload_hash"]
+        time_lines = [_prefixed("Case manifest", line)
+                      for line in time_evidence_lines(case_timestamps.facts)]
         case_signature = _load_manifest(tmpdir).get("signature") or {}
         case_signer = _normalize_key_hex(str(case_signature.get("public_key_hex") or ""))
         for item in events:
@@ -2472,18 +3651,46 @@ def verify_case_package(zip_path: str, args, trusted_keys: set[str]) -> Verifica
             if declared_hash and nested_signature.get("payload_hash_hex") != declared_hash:
                 problems.append("signed payload hash differs from the case manifest")
             nested_signer = _normalize_key_hex(str(nested_signature.get("public_key_hex") or ""))
-            if case_signer and nested_signer and nested_signer != case_signer:
+            other_key = bool(case_signer and nested_signer and nested_signer != case_signer)
+            if other_key:
                 problems.append("signed by a different key than the case manifest")
             if item.get("capture_outcome") != nested_manifest.get("capture_outcome"):
                 problems.append("capture outcome differs from the case manifest")
             if problems:
-                report.checks.append(CheckResult(f"Event {event_id}", False, "; ".join(problems),
-                                                 exit_code=2))
+                report.checks.append(CheckResult(
+                    f"Event {event_id}", False, "; ".join(problems), exit_code=2,
+                    status="WRONG_KEY" if other_key and len(problems) == 1 else "CONTENT_INCONSISTENT"))
                 continue
-            report.checks.append(
-                _summarize_event(event_id, verify_event_package(nested_path, args, trusted_keys))
-            )
+            nested = verify_event_package(nested_path, args, trusted_keys)
+            report.checks.append(_summarize_event(event_id, nested))
+            time_lines.extend(_nested_time_lines(event_id, nested, case_stamps))
+        if report.all_passed:
+            report.checks.append(CheckResult(
+                "Time Evidence", True,
+                "\n".join([*time_lines, _anchor_line(case_timestamps.facts), TIME_MEANING]),
+            ))
     return report
+
+
+def _prefixed(prefix: str, line: str) -> str:
+    return f"{prefix}: {line[:1].lower()}{line[1:]}"
+
+
+def _nested_time_lines(
+    event_id: str, nested: VerificationReport, case_stamps: list[dict]
+) -> list[str]:
+    """Per capture inside a case pack: its own stamps, and the case stamps that also cover it."""
+    timestamps = next((c for c in nested.checks if c.name == "RFC3161 Timestamps"), None)
+    lines = [_prefixed(f"Event {event_id}", line)
+             for line in time_evidence_lines(timestamps.facts if timestamps else {})]
+    if not lines:
+        lines = [f"Event {event_id}: no verified time stamp of its own"]
+    if case_stamps:
+        lines.append(
+            f"Event {event_id}: the case manifest records this pack's SHA-256, so the case "
+            "manifest's stamps (" + _authorities(case_stamps) + ") also cover it"
+        )
+    return lines
 
 
 def verify_package(zip_path: str, args, trusted_keys: set[str]) -> VerificationReport:
@@ -2507,6 +3714,12 @@ def main():
         "; verified on its own and, with a Case Pack, compared with the pack's checkpoints",
     )
     parser.add_argument(
+        "--receipt",
+        default=None,
+        help="A signed data receipt (the issuer's API answer for one receipt, saved as JSON): "
+        "its signature and, once published, its inclusion in a signed public checkpoint",
+    )
+    parser.add_argument(
         "--public-key", "-k",
         action="append",
         default=[],
@@ -2521,6 +3734,19 @@ def main():
         "--trust-anchors", "-t",
         help="PEM file with trusted TSA root/intermediate certificates",
         default=None
+    )
+    parser.add_argument(
+        "--compromised-key",
+        action="append",
+        default=[],
+        metavar="HEX@UTC",
+        help="A pinned key reported compromised since a UTC moment (e.g. <hex>@2026-11-01T00:00:00Z); "
+        "repeatable. A pack it signed passes only on an anchored time stamp older than that",
+    )
+    parser.add_argument(
+        "--status-exit-codes",
+        action="store_true",
+        help="Exit with the named status's own code (docs/VERIFIER.md) instead of 0-6",
     )
     parser.add_argument(
         "--allow-unpinned-key",
@@ -2545,29 +3771,40 @@ def main():
     args = parser.parse_args()
 
     zip_path = args.zip_path
-    if not zip_path and not args.checkpoints:
-        parser.error("give a Case Pack ZIP, --checkpoints, or both")
-    for path in (zip_path, args.checkpoints):
+    if not zip_path and not args.checkpoints and not args.receipt:
+        parser.error("give a Case Pack ZIP, --checkpoints, --receipt, or several")
+    for path in (zip_path, args.checkpoints, args.receipt):
         if path and not os.path.exists(path):
             print(f"{C.FAIL}File not found: {path}{C.END}")
             sys.exit(1)
 
     try:
         trusted_keys = load_trusted_keys(args.public_key, args.trusted_keys)
+        args.key_states = load_key_states(args.trusted_keys, args.compromised_key)
     except (OSError, ValueError) as exc:
         print(f"{C.FAIL}Invalid trusted key input: {exc}{C.END}")
-        sys.exit(1)
+        sys.exit(STATUS_CODES["ERROR"] if args.status_exit_codes else 1)
+    # A key marked compromised is pinned: it still authenticates packs older than the compromise.
+    trusted_keys |= set(args.key_states)
 
     report = verify_package(zip_path, args, trusted_keys) if zip_path else VerificationReport()
+    log_digests = None
     if args.checkpoints:
         log_check, log_digests = verify_checkpoint_log(
-            args.checkpoints, trusted_keys, args.trust_anchors
+            args.checkpoints, trusted_keys, args.trust_anchors, args.key_states
         )
         report.checks.append(log_check)
         if zip_path and log_check.passed:
             report.checks.append(check_pack_against_log(zip_path, log_digests))
+        if not log_check.passed:
+            log_digests = None
+    if args.receipt:
+        report.checks.append(verify_receipt_file(
+            args.receipt, trusted_keys, args.key_states, args.trust_anchors,
+            allow_unpinned=args.allow_unpinned_key, log_digests=log_digests,
+        ))
     report.print_report()
-    sys.exit(report.worst_exit_code)
+    sys.exit(report.exit_code(args.status_exit_codes))
 
 if __name__ == "__main__":
     main()

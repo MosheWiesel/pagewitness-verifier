@@ -58,7 +58,9 @@ python3 sentinel_verify.py --checkpoints sentinel-audit-checkpoints.json
 ```
 
 Exit codes: `0` all checks passed, `1` broken or incomplete pack, `2` tampering (hash or signature),
-`3` gap in the audit chain, `4` invalid timestamp.
+`3` gap in the audit chain, `4` invalid timestamp, `6` no trusted key was given to compare the
+signature with. Each failure also has a named status (for example `MISSING_TIMESTAMP`,
+`AUDIT_CHAIN_BROKEN`); with `--status-exit-codes` the process exits with that status's own code (10-29).
 
 `trust_anchors/tsa-trust-anchors.pem` holds the public root certificates of the timestamp
 authorities (DigiCert, Sectigo, FreeTSA). The pack format is described in
