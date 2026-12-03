@@ -3056,11 +3056,11 @@ def check_public_checkpoints(
             continue
         documents[int(document.get("sequence"))] = document
         unpinned = unpinned or warn
-    published, pending = 0, 0
+    published, pending = 0, []
     for batch_id, batch in batches.items():
         sequence = batch.get("checkpoint_sequence") if isinstance(batch, dict) else None
         if sequence is None:
-            pending += 1
+            pending.append(batch)
             continue
         document = documents.get(sequence)
         if document is None:
@@ -3095,14 +3095,58 @@ def check_public_checkpoints(
         f"{published}/{len(batches)} audit anchor batch(es) listed in signed, timestamped "
         f"public checkpoint(s) {', '.join(f'#{n}' for n in sorted(documents)) or '-'}"
     )
-    if pending:
+    # A checkpoint is published once a day and lists every batch anchored before it. A batch
+    # anchored after the newest checkpoint in the pack (the pack's own export, the day's last
+    # actions) is in none yet by design: said as information. A batch the pack shows as older
+    # than one of its checkpoints, or whose time cannot be read, should have been listed there:
+    # that stays a warning.
+    issued = [moment for d in documents.values() if (moment := _utc_moment(d.get("issued_at")))]
+    newest = max(issued) if issued else None
+    # A token's genTime is often whole seconds: a batch stamped within the checkpoint's second
+    # is not taken for an older one.
+    overdue = [batch for batch in pending
+               if (anchored := _anchor_batch_time(batch)) is None
+               or (newest is not None and anchored < newest - timedelta(seconds=1))]
+    if overdue:
         detail += (
-            f"\n{pending} batch(es) were not yet in a public checkpoint when exported; compare "
-            "with the issuer's log at /.well-known/sentinel-audit-checkpoints.json"
+            f"\n{len(overdue)} batch(es) anchored before the pack's latest public checkpoint "
+            "are not listed in it; compare with the issuer's log at "
+            "/.well-known/sentinel-audit-checkpoints.json"
+        )
+    if len(pending) > len(overdue):
+        detail += (
+            f"\nNote: {len(pending) - len(overdue)} batch(es) were anchored after the latest "
+            "public checkpoint, so they go into the next daily one; this is expected in a new "
+            "pack. "
+            "Later, compare with the issuer's log at /.well-known/sentinel-audit-checkpoints.json"
         )
     if unpinned:
         detail += "\nWARNING: checkpoint signer not pinned - re-run with --public-key <issuer key>"
-    return CheckResult(name, True, detail, warning=bool(pending) or unpinned)
+    return CheckResult(name, True, detail, warning=bool(overdue) or unpinned)
+
+
+def _utc_moment(text) -> datetime | None:
+    """An ISO 8601 moment as an aware UTC datetime, or None."""
+    try:
+        moment = datetime.fromisoformat(str(text).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+
+
+def _anchor_batch_time(batch) -> datetime | None:
+    """The genTime of an anchor batch's RFC 3161 token (the token itself is verified by the
+    timestamp check), or None when it cannot be read."""
+    try:
+        from asn1crypto import cms, tsp
+
+        info = cms.ContentInfo.load(base64.b64decode(str(batch.get("token_base64") or ""),
+                                                     validate=True))
+        tst = tsp.TSTInfo.load(info["content"]["encap_content_info"]["content"].contents)
+        moment = tst["gen_time"].native
+    except Exception:
+        return None
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
 
 
 def verify_checkpoint_log(path: str, trusted_keys: set[str], trust_anchors: str | None,
