@@ -3677,6 +3677,9 @@ def verify_case_package(zip_path: str, args, trusted_keys: set[str]) -> Verifica
                                       getattr(args, "key_states", None) or {})
         if key_status:
             report.checks.append(key_status)
+        formal = _load_manifest(tmpdir).get("formal")
+        if case_signature.passed and isinstance(formal, dict):
+            report.checks.append(formal_approval_info(formal))
         case_stamps = [stamp for stamp in case_timestamps.facts.get("stamps") or []
                        if stamp["subject"] == "casepack_payload_hash"]
         time_lines = [_prefixed("Case manifest", line)
@@ -3714,6 +3717,25 @@ def verify_case_package(zip_path: str, args, trusted_keys: set[str]) -> Verifica
                 "\n".join([*time_lines, _anchor_line(case_timestamps.facts), TIME_MEANING]),
             ))
     return report
+
+
+def formal_approval_info(formal: dict) -> CheckResult:
+    """Information, not a check: who approved a Case Pack marked formal. The marking is part of
+    the signed case manifest. A pack approved by the person who asked for it (the only member of
+    the organization who could approve) says so; that is not two-person approval."""
+    requested = str(formal.get("requested_by") or "unknown")
+    approved = str(formal.get("approved_by") or "unknown")
+    when = str(formal.get("approved_at_utc") or "unknown time")
+    if formal.get("independent") is False or (requested == approved and requested != "unknown"):
+        detail = (
+            "Formal Case Pack, NOT independently approved: the person who asked for it "
+            f"({requested}) approved it themselves at {when}, as the only member of the organization who could. "
+            "For information; this does not change the result of the checks."
+        )
+    else:
+        detail = (f"Formal Case Pack: requested by {requested}, approved by a second person "
+                  f"({approved}) at {when}.")
+    return CheckResult("Formal Approval (information)", True, detail)
 
 
 def _prefixed(prefix: str, line: str) -> str:

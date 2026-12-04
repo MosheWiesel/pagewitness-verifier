@@ -529,7 +529,9 @@ manifest.json              package_format=sentinel-case-bundle, package_scope=ca
                            signature (Ed25519 over the case payload hash, same scheme as event packs)
 package_metadata.json      format / version / scope / case_id (must match the manifest)
 timeline.json              case timeline (captures, evidence, audit, timestamps, exports)
-report.pdf                 case summary with the issuer key fingerprint (not authoritative)
+report.pdf                 page 1 in plain words (each capture: title, address, Israel time + UTC,
+                           who captured it, its screenshot, complete or with which gaps; the formal
+                           marking; how to check), then the technical tables (not authoritative)
 events/<event_id>.zip      the event's own Case Pack, signed and timestamped by itself
 timestamps.json, timestamp_tokens/payload_timestamp.der   RFC 3161 token over the case payload hash
 ```
@@ -540,6 +542,14 @@ no undeclared files), the case signature (pinned with `--public-key`), the case 
 timestamp, and then the full event verification of every nested pack. Each nested pack must
 carry the event id and signed payload hash the case manifest records and be signed by the same
 key. The export fails closed: if any event cannot be packaged, no case package is produced.
+
+A pack marked formal carries `formal` in its signed manifest: the approval request, who asked
+(`requested_by`), who approved (`approved_by`, `approved_at_utc`) and the reasons. When nobody
+else in the organization could approve (no other active owner, admin or investigator) and the
+person asking chose to approve it themselves, `formal` also carries `"independent": false` and
+`"self_approved": true`; both verifiers then print it as information ("not independently
+approved"), page 1 of `report.pdf` says it, and it never changes the result of a check. In an
+organization with a second such member, a formal pack still needs that second person.
 
 `POST /api/v1/cases/{id}/exports` only queues the job (202, `job_id`); the worker builds it -
 each event package in its own transaction - and the client polls `/api/v1/exports/{job_id}`.
