@@ -47,6 +47,9 @@ python3 sentinel_verify.py casepack.zip \
     --trust-anchors trust_anchors/tsa-trust-anchors.pem
 ```
 
+A pack that was unzipped and zipped again can still be checked. The report then says "Packed Again", and
+only a SHA-256 given for the original ZIP file no longer fits.
+
 To try it, use the public sample pack:
 <https://sentinelforensic.app/sample/PageWitness-sample-pack-en.zip>.
 

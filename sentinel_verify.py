@@ -64,6 +64,11 @@ signature and, once published, its inclusion path to a signed, timestamped publi
 
 Running it without the repository: see docs/VERIFIER.md and scripts/verify_clean_env.sh.
 
+A pack that was unzipped and zipped again (a Mac does it with one click) is read from inside its
+single top folder, without the files a Mac adds (.DS_Store and ._ files, told by name and by their
+first bytes). Every check still runs on all the rest, and "Packed Again (information)" says so:
+only a SHA-256 of the ZIP file itself is lost. Packs inside a case pack are read as they are.
+
 Every failure also has a named status, printed as "Status: <NAME>" (docs/VERIFIER.md, "Failure
 statuses"): TAMPERED_FILE, MANIFEST_EDITED, MISSING_FILE, EXTRA_FILE, WRONG_KEY, KEY_COMPROMISED,
 MISSING_TIMESTAMP, BAD_TSA_CHAIN, AUDIT_CHAIN_BROKEN, ... With --status-exit-codes the process
@@ -87,6 +92,7 @@ import shutil
 import stat
 import sys
 import tempfile
+import unicodedata
 import zipfile
 import zlib
 from dataclasses import dataclass, field
@@ -180,7 +186,8 @@ def _detail_status(name: str, detail: str) -> str | None:
     if name == "Signing Key Status":
         return "KEY_COMPROMISED"
     if name in ("Audit Chain", "Public Audit Checkpoints", "Bitcoin Proofs", "Checkpoint Log"):
-        return "AUDIT_CHAIN_BROKEN"
+        # A package the verifier lacks (cryptography) says nothing about the pack's chain.
+        return "ERROR" if "no module named" in lower else "AUDIT_CHAIN_BROKEN"
     if name == "RFC3161 Timestamps":
         if "required to verify" in text or "Cannot load trust anchors" in text:
             return "ERROR"
@@ -281,15 +288,74 @@ class VerificationReport:
         print(f"{'='*60}\n")
 
 
+# What a Mac adds when it packs a folder: the name, and the first bytes such a file always has.
+# Anything else under these names is an undeclared file like any other.
+_DS_STORE_MAGIC = b"\x00\x00\x00\x01Bud1"
+_APPLE_DOUBLE_MAGIC = b"\x00\x05\x16\x07"
+_AS_IS = ("", frozenset())
+
+
+def _is_system_leftover(archive: zipfile.ZipFile, entry: zipfile.ZipInfo) -> bool:
+    if "\\" in entry.filename:
+        return False
+    if entry.is_dir():
+        return entry.filename.startswith("__MACOSX/")
+    name = entry.filename.rsplit("/", 1)[-1]
+    magic = (_DS_STORE_MAGIC if name == ".DS_Store"
+             else _APPLE_DOUBLE_MAGIC if name.startswith("._") else None)
+    if magic is None:
+        return False
+    with archive.open(entry) as handle:
+        return handle.read(len(magic)) == magic
+
+
+def repacked_layout(zip_path: str) -> tuple[str, frozenset[str]]:
+    """How a pack that was unzipped and zipped again differs from the issued file: the one top
+    folder everything sits in ("" when there is none) and the system files a Mac added."""
+    try:
+        with zipfile.ZipFile(zip_path) as archive:
+            entries = archive.infolist()
+            leftovers = frozenset(e.filename for e in entries if _is_system_leftover(archive, e))
+        names = [e.filename for e in entries if e.filename not in leftovers]
+        top = names[0].split("/")[0] + "/" if names else ""
+        plain = all(
+            name.startswith(top) and "\\" not in name
+            and not {"", ".", ".."} & set(name.removesuffix("/").split("/"))
+            for name in names
+        )
+        return (top if plain and f"{top}manifest.json" in names else ""), leftovers
+    except Exception:  # unreadable or encrypted: the archive checks say what is wrong
+        return _AS_IS
+
+
+def packed_again_info(report: "VerificationReport", top: str, leftovers: frozenset[str]) -> CheckResult:
+    """Information, not a check: this ZIP is not the file that was issued."""
+    unchanged = report.all_passed and any(
+        c.name == "Ed25519 Signature" and not c.warning for c in report.checks)
+    how = [f"Read from inside the folder {top[:-1]!r}"] if top else []
+    files = sum(not name.endswith("/") for name in leftovers)
+    if files:
+        how.append(f"Left out {files} system file(s) that a Mac adds (.DS_Store, ._*)")
+    return CheckResult("Packed Again (information)", True, "\n".join([
+        "This ZIP was opened and packed again"
+        + ("; its contents are unchanged." if unchanged else "."),
+        *how,
+        "A SHA-256 given for the ZIP file itself was not checked and fits only the original file: "
+        "to compare it, ask for that file.",
+    ]))
+
+
 def safe_extract_archive(
     archive: zipfile.ZipFile,
     destination: str,
     *,
+    layout: tuple[str, frozenset[str]] = _AS_IS,
     max_files: int = 5000,
     max_uncompressed_bytes: int = 500 * 1024 * 1024,
     max_ratio: int = 200,
 ) -> None:
     """Extract a bounded archive without traversal, links, or ZIP bombs."""
+    top, leftovers = layout
     entries = archive.infolist()
     if len(entries) > max_files:
         raise ValueError("ZIP contains too many entries")
@@ -301,7 +367,9 @@ def safe_extract_archive(
         path = PurePosixPath(normalized)
         if not normalized or normalized.startswith("/") or path.is_absolute() or ".." in path.parts:
             raise ValueError("ZIP contains an unsafe path")
-        canonical = path.as_posix()
+        # Names that differ only in case or Unicode form are one file on a Mac or on Windows: the
+        # second would overwrite the first, and only the second would be checked.
+        canonical = unicodedata.normalize("NFC", path.as_posix()).casefold()
         if canonical in seen:
             raise ValueError("ZIP contains duplicate paths")
         seen.add(canonical)
@@ -315,6 +383,10 @@ def safe_extract_archive(
             raise ValueError("ZIP expands beyond the allowed size")
         if entry.file_size > 1024 * 1024 and entry.file_size / max(1, entry.compress_size) > max_ratio:
             raise ValueError("ZIP compression ratio exceeds the safety limit")
+        if entry.filename in leftovers:
+            continue
+        if top:
+            path = PurePosixPath(*path.parts[1:])
         target = (destination_path / Path(*path.parts)).resolve()
         if target != destination_path and destination_path not in target.parents:
             raise ValueError("ZIP contains an unsafe path")
@@ -677,6 +749,20 @@ def _png_dimensions(data: bytes):
     return int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
 
 
+def _jpeg_dimensions(data: bytes):
+    """Width and height from a JPEG's frame header: a phone's screenshot may be a JPEG."""
+    at = 2
+    while data.startswith(b"\xff\xd8\xff") and at + 9 < len(data) and data[at] == 0xFF:
+        marker = data[at + 1]
+        if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:
+            at += 2
+            continue
+        if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+            return int.from_bytes(data[at + 7:at + 9], "big"), int.from_bytes(data[at + 5:at + 7], "big")
+        at += 2 + int.from_bytes(data[at + 2:at + 4], "big")
+    return None
+
+
 INDEX_TYPES = {"MEDIA_INDEX", "CRAWL_MAP", "SCREENSHOT", "HTTP_TRANSACTION_JSON"}
 MEDIA_TYPES = {"IMAGE", "VIDEO", "AUDIO", "DOCUMENT"}
 
@@ -731,10 +817,12 @@ def check_capture_indexes(extract_dir: str) -> CheckResult:
             data = handle.read()
         counts[kind] += 1
         if kind == "SCREENSHOT":
-            dims = _png_dimensions(data)
+            # The format the signed manifest names, and no other.
+            jpeg = item.get("mime_type_detected") == "image/jpeg"
+            dims = (_jpeg_dimensions if jpeg else _png_dimensions)(data)
             meta = item.get("capture_metadata") or {}
             if dims is None:
-                problems.append(f"{item_id}: screenshot is not a PNG image")
+                problems.append(f"{item_id}: screenshot is not a {'JPEG' if jpeg else 'PNG'} image")
             elif meta.get("width") is not None and (meta.get("width"), meta.get("height")) != dims:
                 problems.append(f"{item_id}: screenshot dimensions differ from capture metadata")
             continue
@@ -1296,6 +1384,44 @@ def _check_claims(extract_dir: str, data, manifest: dict) -> tuple[list[str], li
     return facts, problems
 
 
+CERTIFICATE_MODES = {"plain_fetch": "server", "rendered_browser": "server", "stealth_browser": "server",
+                     "user_browser_extension": "extension", "user_screen_share": "shared_screen",
+                     "user_own_files": "own_files",
+                     "not_recorded": "not_recorded"}
+
+
+def _check_capture_certificate(extract_dir: str, data, manifest: dict
+                               ) -> tuple[list[str], list[str]]:
+    """The capture method certificate's facts against the manifest it was read from: the same
+    event, every evidence file with the same hash and none more, the same audit chain end and a
+    method that matches the items' own capture_method. Its PDFs are checked by their hashes."""
+    if not isinstance(data, dict) or data.get("schema") != "pagewitness-capture-certificate/1":
+        return [], ["not a capture certificate this verifier knows"]
+    problems = []
+    if str(data.get("event_id")) != str(manifest.get("event_id")):
+        problems.append("names another event than the manifest")
+    stated = {(str(f.get("id")), f.get("sha256"))
+              for f in data.get("files") or [] if isinstance(f, dict)}
+    recorded = {(str(i.get("id")), i.get("file_hash_sha256"))
+                for i in manifest.get("evidence_items") or []
+                if isinstance(i, dict) and i.get("file_hash_sha256")}
+    if stated != recorded:
+        problems.append(f"lists {len(stated ^ recorded)} file hash(es) the manifest does not")
+    stated_end = (data.get("audit") or {}).get("final_hash") or ""
+    if stated_end != (manifest.get("audit_final_hash") or ""):
+        problems.append("states another audit chain end than the manifest")
+    method = (data.get("how") or {}).get("method")
+    modes = {i.get("capture_method") for i in manifest.get("evidence_items") or []
+             if isinstance(i, dict) and i.get("capture_method")}
+    if method not in CERTIFICATE_MODES:
+        problems.append(f"states an unknown method {str(method)[:40]!r}")
+    elif modes and modes != {CERTIFICATE_MODES[method]}:
+        problems.append(f"states method {method}, the items say {', '.join(sorted(modes))}")
+    if problems:
+        return [], problems
+    return [f"method: {method}; {len(stated)} file hash(es) match the manifest"], []
+
+
 def check_derived_files(extract_dir: str) -> CheckResult:
     """Case Pack 1.6 derived files: listed as derived, not evidence; never a failure.
 
@@ -1343,7 +1469,8 @@ def check_derived_files(extract_dir: str) -> CheckResult:
         checker = {"ai_assessments": _check_ai_assessments,
                    "post_records": _check_post_records,
                    "media_text": _check_media_text,
-                   "claims": _check_claims}.get(item.get("kind"))
+                   "claims": _check_claims,
+                   "capture_certificate": _check_capture_certificate}.get(item.get("kind"))
         if checker is not None:
             try:
                 facts, more = checker(extract_dir, json.loads(data_bytes), manifest)
@@ -1390,11 +1517,12 @@ def check_capture_outcome(extract_dir: str) -> CheckResult:
 
 
 PROVENANCE_SINCE = (1, 7)
-CAPTURE_METHODS = {"server", "extension", "shared_screen", "not_recorded"}
+CAPTURE_METHODS = {"server", "extension", "shared_screen", "own_files", "not_recorded"}
 _METHOD_WORDS = {
     "server": "a capture by the PageWitness server",
     "extension": "a capture sent by the investigator's browser extension",
     "shared_screen": "a capture of the investigator's shared screen",
+    "own_files": "files the user made on their own device and sent; not a capture by the server",
     "not_recorded": "a capture whose method was not recorded when it was made",
 }
 
@@ -1559,7 +1687,7 @@ def _provenance_problems(manifest: dict, block: dict) -> list[str]:
         fetched = egress.get("fetched_by")
         if method == "server" and fetched != "server":
             problems.append("egress.fetched_by contradicts a server capture")
-        if method in ("extension", "shared_screen") and fetched == "server":
+        if method in ("extension", "shared_screen", "own_files") and fetched == "server":
             problems.append("egress.fetched_by says the server fetched a capture sent by a browser")
         if not isinstance(egress.get("server_address_disclosed"), bool):
             problems.append("egress.server_address_disclosed is not true or false")
@@ -1692,7 +1820,7 @@ def verify_warc_file(path: str) -> tuple[dict, list[str]]:
     Returns (stats, problems). Self-contained: no warcio needed to verify.
     """
     stats = {"records": 0, "response": 0, "request": 0, "warcinfo": 0, "truncated": 0,
-             "digests_checked": 0}
+             "digests_checked": 0, "payloads": {}}
     problems: list[str] = []
     try:
         for position, member in enumerate(_iter_gzip_members(path)):
@@ -1743,6 +1871,9 @@ def verify_warc_file(path: str) -> tuple[dict, list[str]]:
                 split = block.find(b"\r\n\r\n")
                 payload = block[split + 4:] if split >= 0 else b""
                 payload_ok = _check_warc_digest(headers.get("warc-payload-digest"), payload)
+                if kind == "response":  # each embedded file's own SHA-256, by its record id
+                    record_id = headers.get("warc-record-id")
+                    stats["payloads"][record_id] = hashlib.sha256(payload).hexdigest()
                 if payload_ok is False:
                     problems.append(f"record {position}: WARC-Payload-Digest mismatch")
                 elif payload_ok:
@@ -1768,7 +1899,11 @@ def check_capture_archives(extract_dir: str) -> CheckResult:
         i for i in manifest.get("evidence_items") or []
         if isinstance(i, dict) and i.get("type") in ARCHIVE_TYPES and _expects_evidence_file(i)
     ]
+    index = manifest.get("resource_hashes") or []
     if not items:
+        if index:
+            return CheckResult(name, False, "The manifest lists embedded resources but the "
+                               "package has no network archive", exit_code=2)
         return CheckResult(name, True, "No network archive / page copies in this package")
     if not _uses_evidence_tree(manifest):
         return CheckResult(name, False, "Page archives require the evidence-tree layout", exit_code=2)
@@ -1777,6 +1912,7 @@ def check_capture_archives(extract_dir: str) -> CheckResult:
                            warning=True)
     problems: list[str] = []
     notes: list[str] = []
+    payloads: dict = {}
     for item in items:
         item_id = str(item.get("id"))
         kind = item.get("type")
@@ -1789,6 +1925,7 @@ def check_capture_archives(extract_dir: str) -> CheckResult:
         size = os.path.getsize(path)
         if kind == "WARC_ARCHIVE":
             stats, warc_problems = verify_warc_file(path)
+            payloads.update(stats["payloads"])
             problems.extend(f"{item_id}: {problem}" for problem in warc_problems[:20])
             if meta.get("records") is not None and meta.get("records") != stats["records"]:
                 problems.append(f"{item_id}: WARC has {stats['records']} records, capture metadata says {meta.get('records')}")
@@ -1835,9 +1972,82 @@ def check_capture_archives(extract_dir: str) -> CheckResult:
                 problems.append(f"{item_id}: page metadata has an unknown format")
             else:
                 notes.append("page metadata ok")
+    if index:
+        # The manifest's signed index of embedded files (CSS, JS, images, media...): each must be
+        # the WARC record it names, byte for byte, so one file can be checked on its own.
+        wrong = [entry for entry in index if not isinstance(entry, dict)
+                 or payloads.get(entry.get("record_id")) != entry.get("sha256")]
+        if wrong:
+            problems.append(f"{len(wrong)} of {len(index)} embedded resource hash(es) in the "
+                            "manifest do not match their WARC record")
+        else:
+            notes.append(f"{len(index)} embedded resource(s) each match their own SHA-256 in "
+                         "the manifest")
     if problems:
         return CheckResult(name, False, f"{len(problems)} problem(s):\n" + "\n".join(problems[:50]), exit_code=2)
     return CheckResult(name, True, "; ".join(notes))
+
+
+def check_device_signature(extract_dir: str) -> CheckResult | None:
+    """A capture the extension signed on the user's device: its upload manifest, kept byte for
+    byte in the pack, must verify under the install's public key the capture record names (and
+    the key must have that SHA-256). None when the pack states no device signature."""
+    name = "Signed on the User's Device"
+    try:
+        manifest = _load_manifest(extract_dir)
+    except Exception:
+        return None
+    items = [i for i in manifest.get("evidence_items") or [] if isinstance(i, dict)]
+    signed = next((((i.get("capture_metadata") or {}).get("browser_capture") or {})
+                   .get("device_signature") for i in items
+                   if ((i.get("capture_metadata") or {}).get("browser_capture") or {})
+                   .get("device_signature")), None)
+    if not isinstance(signed, dict):
+        return None
+    if not signed.get("verified"):
+        return CheckResult(name, True, "WARNING: the install that sent this capture has a "
+                           "registered key but did not sign it", warning=True)
+    upload = next((i for i in items if (i.get("capture_metadata") or {}).get("variant")
+                   == "browser_upload_manifest"), None)
+    if _load_package_metadata(extract_dir).get("evidence_files_included") is False:
+        return CheckResult(name, True, "WARNING: evidence files are not included; the device "
+                           "signature was not checked", warning=True)
+    try:
+        import base64
+
+        from cryptography.exceptions import InvalidSignature
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
+        from cryptography.hazmat.primitives.serialization import load_der_public_key
+
+        if upload is None:
+            raise ValueError("the signed upload manifest is not in the package")
+        with open(resolve_export_path(extract_dir, upload.get("export_path")), "rb") as handle:
+            data = handle.read()
+        der = base64.b64decode(str(signed.get("public_key_spki_base64") or ""), validate=True)
+        if hashlib.sha256(der).hexdigest() != signed.get("key_sha256"):
+            raise ValueError("the public key does not have the SHA-256 the record names")
+        raw = base64.b64decode(str(signed.get("signature_base64") or ""), validate=True)
+        if len(raw) != 64:
+            raise ValueError("not a P-256 signature")
+        key = load_der_public_key(der)
+        if not isinstance(key, ec.EllipticCurvePublicKey) or key.curve.name != "secp256r1":
+            raise ValueError("not an ECDSA P-256 key")
+        signature = encode_dss_signature(int.from_bytes(raw[:32], "big"),
+                                         int.from_bytes(raw[32:], "big"))
+        key.verify(signature, data, ec.ECDSA(hashes.SHA256()))
+    except ImportError:
+        return CheckResult(name, True, "WARNING: the cryptography package is not installed; the "
+                           "device signature was not checked", warning=True)
+    except (ValueError, InvalidSignature) as exc:
+        reason = str(exc) or "the signature does not verify"
+        return CheckResult(name, False, f"Device signature: {reason}", exit_code=2)
+    return CheckResult(name, True, (
+        f"The upload manifest was signed on the user's device by extension install "
+        f"{signed.get('install_id')} (key SHA-256 {str(signed.get('key_sha256'))[:16]}...), "
+        "and the signature verifies. It shows the files left that install as listed; it does not "
+        "show what the page was."))
 
 
 def _manifest_payload_bytes(manifest: dict) -> bytes:
@@ -2227,6 +2437,37 @@ def _authority_name(cert) -> str:
     return cert.subject.rfc4514_string()
 
 
+def _null_params(algorithm) -> bool:
+    from asn1crypto import core
+
+    return isinstance(algorithm["parameters"], (core.Null, core.Void))
+
+
+def _token_structure_problem(signed_data, signer) -> str | None:
+    """The first unsigned SignedData/SignerInfo field not in its only valid form, or None."""
+    if signed_data["version"].native != "v3":
+        return "SignedData version is not 3"
+    if [a.dump() for a in signed_data["digest_algorithms"]] != [signer["digest_algorithm"].dump()]:
+        return "SignedData digest algorithms differ from the signer's"
+    sid_version = {"issuer_and_serial_number": "v1", "subject_key_identifier": "v3"}
+    if signer["version"].native != sid_version.get(signer["sid"].name):
+        return "SignerInfo version does not match its signer identifier"
+    if signer["digest_algorithm"]["algorithm"].native not in {"sha256", "sha384", "sha512"} \
+            or not _null_params(signer["digest_algorithm"]):
+        return "unsupported or malformed digest algorithm"
+    sig_alg = signer["signature_algorithm"]["algorithm"].native
+    known = {"rsassa_pkcs1v15", *_RSA_SIG_HASH, *_EC_SIG_HASH}
+    if sig_alg != "rsassa_pss" and (sig_alg not in known or (
+            sig_alg not in _EC_SIG_HASH and not _null_params(signer["signature_algorithm"]))):
+        return "unsupported or malformed signature algorithm"
+    for choice in signed_data["certificates"] or []:
+        if choice.name != "certificate":
+            return "an embedded certificate is not an X.509 certificate"
+        if choice.chosen["signature_value"].contents[:1] != b"\x00":
+            return "an embedded certificate's signature has padding bits"
+    return None
+
+
 def verify_timestamp_token(token_der: bytes, expected_imprint: bytes, anchors: list | None = None):
     """Cryptographically verify an RFC3161 TimeStampToken.
 
@@ -2275,6 +2516,11 @@ def verify_timestamp_token(token_der: bytes, expected_imprint: bytes, anchors: l
         return False, f"expected exactly one SignerInfo, found {len(signer_infos)}", info
     signer = signer_infos[0]
     digest_name = signer["digest_algorithm"]["algorithm"].native
+    # Fields outside the TSA's signature: held to the one form RFC 3161/5652 allows, so a
+    # changed byte there fails instead of being read past.
+    structure = _token_structure_problem(signed_data, signer)
+    if structure:
+        return False, f"token structure is not valid: {structure}", info
     signed_attrs = signer["signed_attrs"]
     if not signed_attrs:
         return False, "SignerInfo has no signed attributes", info
@@ -2348,28 +2594,33 @@ def verify_timestamp_token(token_der: bytes, expected_imprint: bytes, anchors: l
     # Named from the certificate that signed the token, not from timestamps.json (unsigned).
     info["authority"] = _authority_name(signer_cert)
 
-    if anchor_certs:
-        pool = embedded + anchor_certs
-        current = signer_cert
-        for _depth in range(8):
-            if any(current == anchor for anchor in anchor_certs):
-                info["anchored"] = True
-                break
-            issuer = None
-            for candidate in pool:
-                if candidate.subject != current.issuer or candidate == current:
-                    continue
-                try:
-                    current.verify_directly_issued_by(candidate)
-                except Exception:
-                    continue
-                issuer = candidate
-                break
-            if issuer is None:
-                break
-            current = issuer
-        if not info["anchored"]:
-            return False, "TSA certificate does not chain to a supplied trust anchor", info
+    pool = embedded + anchor_certs
+    current, chain = signer_cert, [signer_cert]
+    for _depth in range(8):
+        if any(current == anchor for anchor in anchor_certs):
+            info["anchored"] = True
+            break
+        issuer = None
+        for candidate in pool:
+            if candidate.subject != current.issuer or candidate == current:
+                continue
+            try:
+                current.verify_directly_issued_by(candidate)
+            except Exception:
+                continue
+            issuer = candidate
+            break
+        if issuer is None:
+            break
+        current = issuer
+        chain.append(current)
+    if anchor_certs and not info["anchored"]:
+        return False, "TSA certificate does not chain to a supplied trust anchor", info
+    # The token's certificate set is outside the TSA's signature: a copy there that is not a
+    # link of the verified chain (one changed byte in an embedded root, say) is a changed token.
+    if any(not any(cert == link for link in chain) for cert in embedded):
+        return False, "a certificate embedded in the token is not part of its verified chain " \
+            "(changed or foreign)", info
     return True, "signature valid", info
 
 
@@ -2425,11 +2676,15 @@ def _record_proof_delay(entry: dict, info: dict, delays: list[timedelta]) -> Non
 def _record_capture_proof(
     entry: dict, info: dict, captured: list[tuple[datetime, str, timedelta]]
 ) -> None:
-    """A proven CAPTURED entry: when the outside timestamp saw it, by whom, how late."""
+    """A proven entry with a captured file's SHA-256 (CAPTURED for the page's files, CREATED for
+    the request's text): when the outside timestamp saw it, by whom, how late."""
     full = entry.get("full_entry") or entry
     moment = _claimed_moment(entry)
     action = entry.get("action") or full.get("action")
-    if action != "CAPTURED" or moment is None or info.get("gen_time") is None:
+    details = full.get("details") if isinstance(full.get("details"), dict) else {}
+    holds_file = action == "CAPTURED" or (action == "CREATED" and details.get("evidence_id")
+                                          and details.get("sha256"))
+    if not holds_file or moment is None or info.get("gen_time") is None:
         return
     captured.append((info["gen_time"], str(info.get("tsa") or "?"), info["gen_time"] - moment))
 
@@ -2770,7 +3025,9 @@ def check_rfc3161_tokens(
         try:
             ok, detail, info = verify_timestamp_token(token_der, bytes.fromhex(sha256_hex), anchors)
         except Exception as e:
-            failures.append(f"{subject}: cannot parse token: {e}")
+            # A changed length byte can make the parser's message a 160-digit number: cut it.
+            failures.append(f"{subject}: the token is damaged and cannot be read "
+                            f"({type(e).__name__}: {str(e)[:80]})")
             continue
         if not ok:
             failures.append(f"{subject}: {detail}")
@@ -3344,11 +3601,12 @@ def verify_receipt_file(path: str, trusted_keys: set[str], key_states: dict | No
 def check_pack_against_log(zip_path: str, log_digests: dict[int, str]) -> CheckResult:
     """The checkpoints inside an event Case Pack are the ones in the public log."""
     name = "Case Pack vs Public Log"
+    member = f"{repacked_layout(zip_path)[0]}audit_chain.json"
     try:
         with zipfile.ZipFile(zip_path) as archive:
-            if "audit_chain.json" not in archive.namelist():
+            if member not in archive.namelist():
                 return CheckResult(name, True, "not applicable (no audit_chain.json at top level)")
-            chain = json.loads(archive.read("audit_chain.json"))
+            chain = json.loads(archive.read(member))
     except Exception as e:
         return CheckResult(name, False, f"Cannot read audit_chain.json: {e}", exit_code=1)
     records = chain.get("public_checkpoints") if isinstance(chain, dict) else None
@@ -3413,6 +3671,7 @@ def check_worm_proof(extract_dir: str, allow_no_worm: bool = False) -> CheckResu
     issues = []
     compliance_count = 0
     covered = set()
+    locked_until: list[datetime] = []
 
     for wi in worm_items:
         eid = str(wi.get("evidence_id") or "")
@@ -3430,6 +3689,19 @@ def check_worm_proof(extract_dir: str, allow_no_worm: bool = False) -> CheckResu
             manifest_hash = evidence_map[eid].get("file_hash_sha256")
             if worm_hash and manifest_hash and worm_hash != manifest_hash:
                 issues.append(f"{eid}: hash mismatch worm vs manifest")
+            item = evidence_map[eid]
+            for worm_field, item_field in (("object_key", "storage_path"), ("version_id", "version_id"),
+                                           ("size", "file_size_bytes")):
+                if wi.get(worm_field) not in (None, "") and item.get(item_field) not in (None, "") \
+                        and str(wi[worm_field]) != str(item[item_field]):
+                    issues.append(f"{eid}: {worm_field} differs between worm_proof.json and the manifest")
+            until, captured = _utc_moment(wi.get("retain_until")), _utc_moment(item.get("captured_at_utc"))
+            if wi.get("retain_until") and until is None:
+                issues.append(f"{eid}: retain_until is not a date")
+            elif until and captured and until <= captured:
+                issues.append(f"{eid}: the lock ended before the capture ({wi['retain_until']})")
+            elif until:
+                locked_until.append(until)
 
         mode = str(wi.get("retention_mode") or "").upper()
         if "COMPLIANCE" in mode:
@@ -3449,14 +3721,16 @@ def check_worm_proof(extract_dir: str, allow_no_worm: bool = False) -> CheckResu
             "\n".join(issues), exit_code=2
         )
 
+    until = f"; locked until {_utc(min(locked_until))} at the earliest" if locked_until else ""
     return CheckResult(
         "WORM Proof", True,
         f"{len(worm_items)} item(s), {compliance_count} in COMPLIANCE mode, "
-        f"all {len(evidence_map)} stored evidence item(s) covered"
+        f"all {len(evidence_map)} stored evidence item(s) covered{until}"
     )
 
 
-def verify_event_package(zip_path: str, args, trusted_keys: set[str]) -> VerificationReport:
+def verify_event_package(zip_path: str, args, trusted_keys: set[str],
+                         layout: tuple[str, frozenset[str]] = _AS_IS) -> VerificationReport:
     """All checks for one event Case Pack (1.0-1.3)."""
     report = VerificationReport()
 
@@ -3470,7 +3744,7 @@ def verify_event_package(zip_path: str, args, trusted_keys: set[str]) -> Verific
     with tempfile.TemporaryDirectory(prefix="sentinel_verify_") as tmpdir:
         try:
             with zipfile.ZipFile(zip_path, 'r') as zf:
-                safe_extract_archive(zf, tmpdir)
+                safe_extract_archive(zf, tmpdir, layout=layout)
         except (zipfile.BadZipFile, ValueError) as exc:
             report.checks.append(
                 CheckResult("ZIP Safe Extraction", False, str(exc), exit_code=1)
@@ -3493,6 +3767,10 @@ def verify_event_package(zip_path: str, args, trusted_keys: set[str]) -> Verific
 
         # Case Pack 1.3 WARC / HAR / MHTML / PDF / page metadata
         report.checks.append(check_capture_archives(tmpdir))
+        # Signed on the user's device: the install's signature over its upload manifest
+        device = check_device_signature(tmpdir)
+        if device is not None:
+            report.checks.append(device)
 
         # Case Pack 1.4 declared capture outcome
         report.checks.append(check_capture_outcome(tmpdir))
@@ -3551,11 +3829,11 @@ CASE_MAX_UNCOMPRESSED_BYTES = 8 * 1024 * 1024 * 1024
 _UUID_CHARS = set("0123456789abcdef-")
 
 
-def _archive_manifest(zip_path: str):
+def _archive_manifest(zip_path: str, top: str = ""):
     """manifest.json of an archive without extracting it, or None."""
     try:
         with zipfile.ZipFile(zip_path) as zf:
-            info = zf.getinfo("manifest.json")
+            info = zf.getinfo(f"{top}manifest.json")
             if info.file_size > 64 * 1024 * 1024:
                 return None
             return json.loads(zf.read(info))
@@ -3642,7 +3920,8 @@ def _summarize_event(event_id: str, nested: VerificationReport) -> CheckResult:
     return CheckResult(f"Event {event_id}", True, detail, warning=bool(warned))
 
 
-def verify_case_package(zip_path: str, args, trusted_keys: set[str]) -> VerificationReport:
+def verify_case_package(zip_path: str, args, trusted_keys: set[str],
+                        layout: tuple[str, frozenset[str]] = _AS_IS) -> VerificationReport:
     """A case package: a signed, timestamped manifest over complete event Case Packs.
 
     The case manifest, its signature and payload timestamp are verified first;
@@ -3658,7 +3937,8 @@ def verify_case_package(zip_path: str, args, trusted_keys: set[str]) -> Verifica
     with tempfile.TemporaryDirectory(prefix="sentinel_verify_case_") as tmpdir:
         try:
             with zipfile.ZipFile(zip_path, "r") as zf:
-                safe_extract_archive(zf, tmpdir, max_uncompressed_bytes=CASE_MAX_UNCOMPRESSED_BYTES)
+                safe_extract_archive(zf, tmpdir, layout=layout,
+                                     max_uncompressed_bytes=CASE_MAX_UNCOMPRESSED_BYTES)
         except (zipfile.BadZipFile, ValueError) as exc:
             report.checks.append(CheckResult("ZIP Safe Extraction", False, str(exc), exit_code=1))
             return report
@@ -3703,6 +3983,10 @@ def verify_case_package(zip_path: str, args, trusted_keys: set[str]) -> Verifica
                 problems.append("signed by a different key than the case manifest")
             if item.get("capture_outcome") != nested_manifest.get("capture_outcome"):
                 problems.append("capture outcome differs from the case manifest")
+            if (item.get("original_url"), item.get("capture_time_utc") or None) != (
+                    nested_manifest.get("event_original_url"),
+                    nested_manifest.get("event_created_at_utc") or None):
+                problems.append("address or capture time differs from the case manifest")
             if problems:
                 report.checks.append(CheckResult(
                     f"Event {event_id}", False, "; ".join(problems), exit_code=2,
@@ -3760,10 +4044,14 @@ def _nested_time_lines(
 
 
 def verify_package(zip_path: str, args, trusted_keys: set[str]) -> VerificationReport:
-    manifest = _archive_manifest(zip_path)
-    if isinstance(manifest, dict) and manifest.get("package_scope") == "case":
-        return verify_case_package(zip_path, args, trusted_keys)
-    return verify_event_package(zip_path, args, trusted_keys)
+    layout = repacked_layout(zip_path)
+    manifest = _archive_manifest(zip_path, layout[0])
+    case = isinstance(manifest, dict) and manifest.get("package_scope") == "case"
+    report = (verify_case_package if case else verify_event_package)(
+        zip_path, args, trusted_keys, layout)
+    if any(layout) and all(c.passed for c in report.checks if c.name.startswith("ZIP ")):
+        report.checks.append(packed_again_info(report, *layout))
+    return report
 
 
 def main():
